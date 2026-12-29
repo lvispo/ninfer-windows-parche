@@ -1,0 +1,1402 @@
+diff --git a/apps/cli/options.cpp b/apps/cli/options.cpp
+index 0f2ec83..22962ac 100644
+--- a/apps/cli/options.cpp
++++ b/apps/cli/options.cpp
+@@ -87,7 +87,7 @@ std::string usage_text(const char* argv0) {
+            "       [--kv-dtype bf16|int8|fp8|nvfp4|k8v4|rk8v4|rk4v4|rk4v4-e8|rk2v4-e8]\n"
+            "       [--spec mtp|dflash|dflash2 --draft-tokens N]\n"
+            "       [--lm-head-draft]\n"
+-           "       [--ngram off|chain [--ngram-max V] [--ngram-n N] [--ngram-min N]\n"
++           "       [--ngram off|chain|copy [--ngram-max V] [--ngram-n N] [--ngram-min N]\n"
+            "        [--ngram-pool-mib M]]\n"
+            "       [--temperature F] [--top-p F] [--top-k N] [--min-p F]\n"
+            "       [--presence-penalty F] [--frequency-penalty F] [--seed N] [--greedy]\n"
+diff --git a/docs/cli.md b/docs/cli.md
+index 2a99f5e..9400b38 100644
+--- a/docs/cli.md
++++ b/docs/cli.md
+@@ -188,6 +188,19 @@ the wide rounds:
+   --ngram chain --ngram-max 15
+ ```
+ 
++With DFlash2, `--ngram copy` enables copy rounds; they are off by default. When the pool continues the
++last `--ngram-n` tokens for at least `--draft-tokens` tokens, the round verifies that continuation at
++the window `--ngram-max` (range `draft-tokens .. 15`) and does not run the drafter; every other round
++is an unchanged DFlash2 round. A window equal to `--draft-tokens` keeps the 8-column verify kernels.
++A copy that keeps fewer than half of `--draft-tokens` drafts hands the next rounds back to the
++drafter. Use a longer key than the MTP chain, such as `--ngram-n 12`, because a wrong copy costs a
++whole DFlash2 round:
++
++```bash
++  --spec dflash2 --draft-tokens 7 --lm-head-draft \
++  --ngram copy --ngram-n 12
++```
++
+ For DFlash:
+ 
+ ```bash
+@@ -225,7 +238,7 @@ The table lists executable defaults. The examples above select FP8 KV and MTP3.
+ | `--spec mtp\|dflash\|dflash2` | speculative backend | off |
+ | `--draft-tokens N` | MTP `1..5`; DFlash/DFlash2 `1..15` | unset |
+ | `--lm-head-draft` | optimized proposal head | off |
+-| `--ngram off\|chain` | extend MTP proposals with host n-gram drafts (MTP only) | `chain` |
++| `--ngram off\|chain\|copy` | `chain` extends MTP proposals with host n-gram drafts (MTP only); `copy` replaces whole DFlash2 rounds with them (DFlash2 only) | `chain` with MTP, else `off` |
+ | `--ngram-max V` | n-gram verify window, `draft-tokens + 3 .. 15` | `15` |
+ | `--ngram-n N` | n-gram lookup key length, `1..64` | `8` |
+ | `--ngram-min N` | drop pool extensions shorter than N | `1` |
+diff --git a/include/ninfer/types.h b/include/ninfer/types.h
+index d785dce..463c381 100644
+--- a/include/ninfer/types.h
++++ b/include/ninfer/types.h
+@@ -78,18 +78,23 @@ enum class SpeculativeBackend : std::uint8_t {
+     DFlash,
+     DFlash2,
+ };
+-// Host n-gram drafts (llama.cpp ngram-mod style) chained after the MTP proposal. The chain is
+-// enabled by default for the MTP backend; every other speculative backend ignores it.
++// Host n-gram drafts (llama.cpp ngram-mod style). The chain extends the MTP proposal and is enabled
++// by default for the MTP backend. Copy rounds are opt-in for DFlash2. Other backends ignore both.
+ enum class NgramDraftMode : std::uint8_t {
+     Off,
+     // Each row verifies the MTP proposal followed by the pool's continuation of it.
+     Chain,
++    // DFlash2 only: a round whose ledger the pool continues for at least draft_tokens tokens
++    // verifies that continuation at width V+1 and does not run the drafter; every other round is an
++    // unchanged DFlash2 round.
++    Copy,
+ };
+ 
+ struct NgramOptions {
+     NgramDraftMode mode = NgramDraftMode::Chain;
+     // Verify window V: drafts per round, MTP proposal plus pool extension, in
+     // [draft_tokens + 3, 15]. A round uses V only when some row's draft reaches draft_tokens + 3.
++    // Copy rounds always verify V drafts, V in [draft_tokens, 15].
+     std::uint32_t max_drafts = 15;
+     // n: tokens in the pool lookup key, [1,64].
+     std::uint32_t match_tokens = 8;
+@@ -103,7 +108,7 @@ struct SpeculativeOptions {
+     // Startup-fixed K: MTP 1..5; DFlash and DFlash2 1..15 (query width K+1).
+     std::uint32_t draft_tokens = 0;
+     ProposalHead proposal_head = ProposalHead::Full;
+-    // Requires the MTP backend.
++    // Chain requires the MTP backend and Copy the DFlash2 backend.
+     NgramOptions ngram;
+ };
+ 
+@@ -746,12 +751,12 @@ struct SpeculativeStats {
+     std::uint64_t accepted_tokens = 0;
+     std::uint64_t fallback_steps  = 0;
+     std::vector<std::uint64_t> accepted_per_position;
+-    // MTP: the widest verify window V; above draft_window when n-gram drafts are enabled.
++    // The widest verify window V; above draft_window when n-gram drafts are enabled.
+     std::uint32_t verify_window = 0;
+-    // N-gram pool share of drafted_tokens/accepted_tokens; the rest came from the MTP head.
++    // N-gram pool share of drafted_tokens/accepted_tokens; the rest came from the draft model.
+     std::uint64_t ngram_drafted_tokens  = 0;
+     std::uint64_t ngram_accepted_tokens = 0;
+-    // Rounds verified at the n-gram window V instead of the MTP width.
++    // Rounds verified at the n-gram window V instead of the draft model's width.
+     std::uint64_t wide_rounds = 0;
+ };
+ 
+diff --git a/src/product/speculative_options.h b/src/product/speculative_options.h
+index f491003..8ce3e9f 100644
+--- a/src/product/speculative_options.h
++++ b/src/product/speculative_options.h
+@@ -34,6 +34,7 @@ namespace ninfer::product {
+ [[nodiscard]] inline NgramDraftMode parse_ngram_mode(std::string_view value) {
+     if (value == "off") { return NgramDraftMode::Off; }
+     if (value == "chain") { return NgramDraftMode::Chain; }
++    if (value == "copy") { return NgramDraftMode::Copy; }
+     throw std::invalid_argument("invalid n-gram mode: " + std::string(value));
+ }
+ 
+@@ -43,6 +44,8 @@ namespace ninfer::product {
+         return "off";
+     case NgramDraftMode::Chain:
+         return "chain";
++    case NgramDraftMode::Copy:
++        return "copy";
+     }
+     return "unknown";
+ }
+@@ -81,10 +84,13 @@ inline void apply_ngram_cli_option(std::string_view flag, std::string_view value
+ }
+ 
+ // The n-gram chain extends the MTP proposal, so it is on by default for `--spec mtp` and has no
+-// effect elsewhere. Every other backend clears it here, before validation, so the engine plan,
+-// request logs and metrics all report the effective mode.
++// effect elsewhere. DFlash2 keeps its options only when copy rounds were requested. Every other
++// combination is cleared here, before validation, so the engine plan, request logs and metrics all
++// report the effective mode.
+ inline void normalize_speculative_options(SpeculativeOptions& options) {
+-    if (options.backend != SpeculativeBackend::Mtp) {
++    const bool copies = options.backend == SpeculativeBackend::DFlash2 &&
++                        options.ngram.mode == NgramDraftMode::Copy;
++    if (options.backend != SpeculativeBackend::Mtp && !copies) {
+         options.ngram = NgramOptions{.mode = NgramDraftMode::Off};
+     }
+ }
+@@ -96,15 +102,24 @@ inline void validate_ngram_cli_options(const SpeculativeOptions& options) {
+         if (ngram.max_drafts != defaults.max_drafts || ngram.match_tokens != defaults.match_tokens ||
+             ngram.min_drafts != defaults.min_drafts || ngram.pool_bytes != defaults.pool_bytes) {
+             throw std::invalid_argument(
+-                "--ngram-max, --ngram-n, --ngram-min and --ngram-pool-mib require --ngram chain");
++                "--ngram-max, --ngram-n, --ngram-min and --ngram-pool-mib require --ngram chain or "
++                "--ngram copy");
+         }
+         return;
+     }
+-    if (options.backend != SpeculativeBackend::Mtp) {
+-        // normalize_speculative_options clears non-MTP n-gram options before validation.
++    if (options.backend == SpeculativeBackend::Mtp && ngram.mode == NgramDraftMode::Copy) {
++        throw std::invalid_argument("--ngram copy requires --spec dflash2");
++    }
++    if (options.backend != SpeculativeBackend::Mtp && ngram.mode != NgramDraftMode::Copy) {
++        // normalize_speculative_options clears a chain outside MTP before validation.
+         return;
+     }
+-    if (ngram.max_drafts < options.draft_tokens + 3 || ngram.max_drafts > 15) {
++    if (ngram.mode == NgramDraftMode::Copy) {
++        if (ngram.max_drafts < options.draft_tokens || ngram.max_drafts > 15) {
++            throw std::invalid_argument(
++                "--ngram-max must be in [--draft-tokens, 15] with --ngram copy");
++        }
++    } else if (ngram.max_drafts < options.draft_tokens + 3 || ngram.max_drafts > 15) {
+         throw std::invalid_argument("--ngram-max must be in [--draft-tokens + 3, 15]");
+     }
+     if (ngram.match_tokens == 0 || ngram.match_tokens > 64) {
+diff --git a/src/serve/serve_options.cpp b/src/serve/serve_options.cpp
+index 8307f72..0a2d68a 100644
+--- a/src/serve/serve_options.cpp
++++ b/src/serve/serve_options.cpp
+@@ -87,7 +87,7 @@ std::string serve_usage_text(const char* argv0) {
+            "[--response-store-max-records N] [--response-store-max-mib N] "
+            "[--kv-dtype bf16|int8|fp8|nvfp4|k8v4|rk8v4|rk4v4|rk4v4-e8|rk2v4-e8] "
+            "[--spec mtp|dflash|dflash2 --draft-tokens N] "
+-           "[--ngram off|chain [--ngram-max V] [--ngram-n N] [--ngram-min N] [--ngram-pool-mib M]] "
++           "[--ngram off|chain|copy [--ngram-max V] [--ngram-n N] [--ngram-min N] [--ngram-pool-mib M]] "
+            "[--default-max-tokens N] [--default-thinking-budget N] "
+            "[--default-reasoning-effort low|medium|xhigh] "
+            "[--vision] [--vision-max-tokens N] [--no-cuda-graph] [--no-prefix-reuse] "
+diff --git a/src/targets/qwen3_6/export/ninfer/targets/qwen3_6/round_state.h b/src/targets/qwen3_6/export/ninfer/targets/qwen3_6/round_state.h
+index 137a230..1d02c47 100644
+--- a/src/targets/qwen3_6/export/ninfer/targets/qwen3_6/round_state.h
++++ b/src/targets/qwen3_6/export/ninfer/targets/qwen3_6/round_state.h
+@@ -27,7 +27,8 @@ struct RoundStateSpec {
+     std::uint32_t batch_capacity = 1;
+     // MTP: proposal depth K. DFlash: drafts per round.
+     std::uint32_t draft_window   = 0;
+-    // MTP only: the widest verify window V, K<=V<=15. Verify buffers are sized V+1 columns.
++    // MTP: the widest verify window V, K<=V<=15, or 0 for V=K. DFlash2: the copy-round window V,
++    // K<=V<=15, or 0 without copy rounds. Verify buffers are sized for the widest round.
+     std::uint32_t verify_window  = 0;
+     SpeculativeBackend backend   = SpeculativeBackend::None;
+ };
+@@ -94,6 +95,8 @@ struct DFlashDecodeIngress {
+     std::array<std::int32_t, kMaximumConcurrency> state_source_slots{};
+     std::array<std::int32_t, kMaximumConcurrency> state_destination_slots{};
+     std::array<ops::SamplingConfig, kMaximumConcurrency> sampling{};
++    // Copy rounds only: the host's drafts as [V,B]. A drafter round leaves them unread.
++    std::array<TokenId, kMaximumConcurrency * kDFlashDecodeMaximumDrafts> host_drafts{};
+ };
+ 
+ struct DFlashDecodeEgress {
+@@ -297,9 +300,14 @@ struct DFlashDecodeState {
+     Tensor target_hidden;
+     Tensor target_continuation_hidden;
+ 
++    // Verify tensors are sized for the widest round; a frame of `round_drafts` binds exact
++    // [round_drafts+1,B] views over the start of the same storage. With host_drafts the frame's
++    // draft_tokens are the ingress drafts and the proposal and sparse-acceptance tensors stay
++    // unbound.
+     DFlashDecodeState() = default;
+     DFlashDecodeState(DeviceSpan backing, const DFlashDecodeStateLayout& layout,
+-                      std::uint32_t batch_capacity, std::uint32_t draft_window);
++                      std::uint32_t batch_capacity, std::uint32_t round_drafts,
++                      bool host_drafts = false);
+ };
+ 
+ struct RoundState {
+@@ -315,6 +323,8 @@ struct RoundState {
+     std::optional<DFlashPrefillState> dflash_prefill;
+     std::optional<MtpDecodeState> mtp_decode;
+     std::optional<DFlashDecodeState> dflash_decode;
++    // The copy-round frame over the same storage, present when DFlash2 has a copy window.
++    std::optional<DFlashDecodeState> dflash_copy_decode;
+ 
+     RoundState() = default;
+     RoundState(DeviceSpan backing, const RoundStateLayout& layout);
+diff --git a/src/targets/qwen3_6/impl/runtime/dflash_impl.h b/src/targets/qwen3_6/impl/runtime/dflash_impl.h
+index 921299d..04ff72f 100644
+--- a/src/targets/qwen3_6/impl/runtime/dflash_impl.h
++++ b/src/targets/qwen3_6/impl/runtime/dflash_impl.h
+@@ -69,7 +69,7 @@ DFlashFeatureSink prefill_feature_sink_impl(PrefillContext& state,
+ }
+ 
+ template <class V>
+-DFlashFeatureSink batch_feature_sink_impl(DFlashBatchContext& state, const Tensor& lanes,
++DFlashFeatureSink batch_feature_sink_impl(Tensor& pending_features, const Tensor& lanes,
+                                           const Tensor& valid_columns, std::int32_t width,
+                                           std::int32_t batch_size) {
+     if constexpr (!V::supports_dflash) {
+@@ -77,7 +77,7 @@ DFlashFeatureSink batch_feature_sink_impl(DFlashBatchContext& state, const Tenso
+     } else {
+         using Config = typename V::DFlashConfig;
+         return DFlashFeatureSink{
+-            .batch_features      = &dflash_state(state).pending_features,
++            .batch_features      = &pending_features,
+             .batch_lanes         = &lanes,
+             .batch_valid_columns = &valid_columns,
+             .batch_width         = width,
+@@ -501,7 +501,14 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
+         Tensor active_lanes       = frame.active_lanes.slice(0, 0, batch_size);
+         Tensor state_sources      = frame.state_source_slots.slice(0, 0, batch_size);
+         Tensor state_destinations = frame.state_destination_slots.slice(0, 0, batch_size);
+-        Tensor append_positions   = frame.append_positions.slice(1, 0, batch_size);
++        // Every graph appends the same K+1 columns: commit pays off a wider copy round's surplus.
++        const std::int32_t append_width =
++            state.append_width == 0 ? width : static_cast<std::int32_t>(state.append_width);
++        if (append_width > width) {
++            throw std::logic_error("DFlash context append is wider than its round frame");
++        }
++        Tensor append_positions(frame.append_positions.data, DType::I32,
++                                {append_width, batch_size});
+         Tensor append_counts      = frame.append_counts.slice(0, 0, batch_size);
+         Tensor drafts             = frame.draft_tokens.slice(1, 0, batch_size);
+         Tensor verify_ids         = frame.verify_ids.slice(1, 0, batch_size);
+@@ -516,14 +523,21 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
+ 
+         state.execution.work.reset();
+         Tensor compact_features = state.execution.work.alloc(
+-            DType::BF16, {Variant::DFlashConfig::feature_rows, width, batch_size});
+-        ops::prepare_ragged_prefix(dflash_state(state).pending_features, active_lanes,
+-                                   context_starts, frontiers, compact_features, append_positions,
+-                                   append_counts, state.execution.device.stream);
++            DType::BF16, {Variant::DFlashConfig::feature_rows, append_width, batch_size});
++        ops::prepare_ragged_prefix(
++            dflash_state(state).pending_features.slice(1, 0, append_width), active_lanes,
++            context_starts, frontiers, compact_features, append_positions, append_counts,
++            state.execution.device.stream);
+         append_context_impl<Variant>(state, compact_features, append_positions, append_counts,
+                                      state_destinations, dflash_rows, envelopes.append);
+ 
+-        propose_batch_impl<Variant>(state, frame, batch_size, k, envelopes);
++        if (state.host_drafts) {
++            // The host drafts arrived in the ingress, and an unbound proposal_q selects the
++            // deterministic-draft acceptance below.
++            state.execution.work.reset();
++        } else {
++            propose_batch_impl<Variant>(state, frame, batch_size, k, envelopes);
++        }
+         ops::speculative_prepare_verify_inputs(anchors, drafts, frontiers, extents, verify_ids,
+                                                target_positions, state.execution.device.stream);
+ 
+@@ -531,8 +545,9 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
+                          state.execution.linear_attention, state.execution.io,
+                          state.execution.prefill_hidden, state.execution.prefill_chunk, 0, {},
+                          &state.text_cache);
+-        DFlashFeatureSink sink =
+-            batch_feature_sink_impl<Variant>(state, active_lanes, valid_columns, width, batch_size);
++        Tensor round_features  = dflash_state(state).pending_features.slice(1, 0, width);
++        DFlashFeatureSink sink = batch_feature_sink_impl<Variant>(
++            round_features, active_lanes, valid_columns, width, batch_size);
+         {
+             nvtx::ScopedRange target_range(nvtx::Name::DecodeDFlashTarget, nvtx::Category::DFlash,
+                                            static_cast<std::uint64_t>(width) * batch_size);
+diff --git a/src/targets/qwen3_6/impl/runtime/layouts.h b/src/targets/qwen3_6/impl/runtime/layouts.h
+index 8242d22..83749b5 100644
+--- a/src/targets/qwen3_6/impl/runtime/layouts.h
++++ b/src/targets/qwen3_6/impl/runtime/layouts.h
+@@ -75,7 +75,8 @@ struct SequencePlanningInputs {
+     std::uint32_t max_concurrency          = 1;
+     std::uint32_t prefill_chunk            = 0;
+     std::uint32_t draft_window             = 0;
+-    // MTP only: the widest verify window V (K<=V<=15); equals K without n-gram drafts.
++    // The widest verify window V (K<=V<=15): MTP, where it equals K without n-gram drafts, and
++    // DFlash2 with copy rounds. Zero otherwise.
+     std::uint32_t verify_window            = 0;
+     std::uint32_t turn_checkpoint_ring     = 0;
+     SpeculativeBackend speculative_backend = SpeculativeBackend::None;
+@@ -102,7 +103,8 @@ struct SequencePlanImpl<NINFER_QWEN36_VARIANT> {
+     std::uint32_t max_concurrency          = 1;
+     std::uint32_t prefill_chunk            = 0;
+     std::uint32_t draft_window             = 0;
+-    // MTP only: the widest verify window V (K<=V<=15); equals K without n-gram drafts.
++    // The widest verify window V (K<=V<=15): MTP, where it equals K without n-gram drafts, and
++    // DFlash2 with copy rounds. Zero otherwise.
+     std::uint32_t verify_window            = 0;
+     std::uint32_t turn_checkpoint_ring     = 0;
+     SpeculativeBackend speculative_backend = SpeculativeBackend::None;
+diff --git a/src/targets/qwen3_6/impl/runtime/layouts_impl.h b/src/targets/qwen3_6/impl/runtime/layouts_impl.h
+index 924ad93..782304e 100644
+--- a/src/targets/qwen3_6/impl/runtime/layouts_impl.h
++++ b/src/targets/qwen3_6/impl/runtime/layouts_impl.h
+@@ -88,6 +88,20 @@ std::size_t graph_topology_allowance(const std::vector<GraphExecutionProfile>& p
+     return total;
+ }
+ 
++// Drafts of the widest round this plan can verify.
++std::uint32_t widest_round_drafts(const SequencePlanImpl& plan) {
++    return std::max(plan.draft_window, plan.verify_window);
++}
++
++// The host n-gram options in effect: the MTP chain or DFlash2 copy rounds. Every other combination
++// carries options it never uses.
++NgramOptions effective_ngram_options(const SpeculativeOptions& options) {
++    const bool chains = options.backend == SpeculativeBackend::Mtp;
++    const bool copies = options.backend == SpeculativeBackend::DFlash2 &&
++                        options.ngram.mode == NgramDraftMode::Copy;
++    return chains || copies ? options.ngram : NgramOptions{.mode = NgramDraftMode::Off};
++}
++
+ TensorLayout add_tensor(LayoutBuilder& builder, DType dtype,
+                         std::initializer_list<std::int32_t> shape, const char* label) {
+     return builder.add_tensor(dtype, shape, kArenaAlign, label);
+@@ -158,12 +172,8 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
+             builder, GdnReplayRecordSpec{
+                          .layers          = TextConfig::gdn_layers(),
+                          .record_capacity = static_cast<std::int32_t>(plan.max_concurrency),
+-                         // MTP records its widest verify round (V+1); DFlash verifies K+1.
+-                         .width = static_cast<std::int32_t>(
+-                             (plan.speculative_backend == SpeculativeBackend::Mtp
+-                                  ? plan.verify_window
+-                                  : plan.draft_window) +
+-                             1U),
++                         // Records hold the widest verify round: V+1 with n-gram drafts, else K+1.
++                         .width = static_cast<std::int32_t>(widest_round_drafts(plan) + 1U),
+                          .conv_channels   = TextConfig::convolution_dim,
+                          .qk_heads        = TextConfig::gdn_key_heads,
+                          .value_heads     = TextConfig::gdn_value_heads,
+@@ -209,11 +219,12 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
+                 "DFlash prefill target features");
+             dflash.prefill_positions = add_tensor(builder, DType::I32, {effective_prefill_chunk},
+                                                   "DFlash prefill target positions");
+-            dflash.pending_features  = add_tensor(builder, DType::BF16,
+-                                                  {DFlashConfig::feature_rows,
+-                                                   static_cast<std::int32_t>(plan.draft_window + 1U),
+-                                                   static_cast<std::int32_t>(plan.max_concurrency)},
+-                                                  "DFlash pending target features");
++            dflash.pending_features = add_tensor(
++                builder, DType::BF16,
++                {DFlashConfig::feature_rows,
++                 static_cast<std::int32_t>(widest_round_drafts(plan) + 1U),
++                 static_cast<std::int32_t>(plan.max_concurrency)},
++                "DFlash pending target features");
+         }
+     }
+ 
+@@ -222,10 +233,7 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
+                                          .output_rows    = TextConfig::output_rows,
+                                          .batch_capacity = plan.max_concurrency,
+                                          .draft_window   = plan.draft_window,
+-                                         .verify_window  = plan.speculative_backend ==
+-                                                                   SpeculativeBackend::Mtp
+-                                                               ? plan.verify_window
+-                                                               : 0U,
++                                         .verify_window  = plan.verify_window,
+                                          .backend        = plan.speculative_backend});
+     out.prefill_hidden = add_tensor(
+         builder, DType::BF16, {TextConfig::hidden, effective_prefill_chunk}, "step prefill hidden");
+@@ -646,6 +654,24 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
+                 out.dflash_round =
+                     std::max({out.dflash_round, finish(target), accept,
+                               dflash_context_capacity(verify, batch, true), proposal});
++                if (plan.verify_window != 0) {
++                    // A copy round verifies V host drafts through the deterministic-draft
++                    // acceptance; its commit may append up to V+1 target feature columns.
++                    const auto copy_drafts = static_cast<std::int32_t>(plan.verify_window);
++                    const std::int32_t copy_verify    = copy_drafts + 1;
++                    const std::int32_t copy_aggregate = copy_verify * batch;
++                    WorkspaceLayoutBuilder copy_target;
++                    matrix(copy_target, DType::BF16, TextConfig::hidden, copy_aggregate);
++                    target_body(copy_target, copy_aggregate, copy_aggregate,
++                                qwen3_6::TextPhase::Verify, GdnWorkspacePath::ReplayRecord, batch,
++                                copy_verify, copy_verify, text_envelope);
++                    const std::size_t copy_accept =
++                        ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(
++                            TextConfig::token_domain, copy_drafts, copy_drafts, batch, batch);
++                    out.dflash_round =
++                        std::max({out.dflash_round, finish(copy_target), copy_accept,
++                                  dflash_context_capacity(copy_verify, batch, true)});
++                }
+             }
+         }
+     }
+@@ -726,17 +752,19 @@ void validate_target_options(DeviceContext& device, const EngineOptions& options
+         }
+         break;
+     }
+-    // The chain extends MTP proposals only; every other backend carries the default options but
+-    // never uses them, so its ranges are not validated here.
+-    if (const NgramOptions& ngram = options.speculative.ngram;
+-        ngram.mode != NgramDraftMode::Off &&
+-        options.speculative.backend == SpeculativeBackend::Mtp) {
+-        if (ngram.mode != NgramDraftMode::Chain) {
+-            throw std::invalid_argument("unknown n-gram draft mode");
++    // The chain extends MTP proposals and copy rounds replace DFlash2 ones; every other backend
++    // carries the default options but never uses them, so its ranges are not validated here.
++    if (const NgramOptions ngram = effective_ngram_options(options.speculative);
++        ngram.mode != NgramDraftMode::Off) {
++        const bool chains = options.speculative.backend == SpeculativeBackend::Mtp;
++        if (chains != (ngram.mode == NgramDraftMode::Chain)) {
++            throw std::invalid_argument("n-gram draft mode does not match the draft backend");
+         }
+-        if (ngram.max_drafts < options.speculative.draft_tokens + kNgramWideRoundMargin ||
++        const std::uint32_t margin = chains ? kNgramWideRoundMargin : 0U;
++        if (ngram.max_drafts < options.speculative.draft_tokens + margin ||
+             ngram.max_drafts > kMtpVerifyMaximumDrafts) {
+-            throw std::invalid_argument("n-gram verify window must be in [draft_tokens+3,15]");
++            throw std::invalid_argument(
++                "n-gram verify window is outside the range of its draft backend");
+         }
+         if (ngram.match_tokens == 0 || ngram.match_tokens > NgramDraftPool::kMaximumMatchTokens) {
+             throw std::invalid_argument("n-gram match length must be in [1,64]");
+@@ -832,23 +860,31 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
+             impl->graph_allowance_bytes = checked_mul(per_batch_allowance, impl->max_concurrency,
+                                                       "MTP exact-b graph allowance");
+         } else {
+-            const auto class_allowance = [&](std::uint32_t batch_size) {
++            // One graph set per round kind: the drafter round at K and, when enabled, the copy round
++            // at V.
++            const auto class_allowance = [&](std::uint32_t batch_size, std::uint32_t round_drafts) {
+                 const auto profiles =
+-                    dflash_graph_profiles(impl->capacity, impl->draft_window, batch_size);
++                    dflash_graph_profiles(impl->capacity, round_drafts, batch_size);
+                 return graph_topology_allowance(
+                     profiles,
+                     [&](GraphExecutionProfile profile) {
+                         const std::uint64_t final_visible = std::min<std::uint64_t>(
+                             impl->capacity,
+-                            static_cast<std::uint64_t>(profile.max) + impl->draft_window + 1ULL);
++                            static_cast<std::uint64_t>(profile.max) + round_drafts + 1ULL);
+                         return (final_visible <= 4096 ? 12ULL : 16ULL) * kMiB;
+                     },
+                     "DFlash graph allowance");
+             };
+             for (std::uint32_t batch_size = 1; batch_size <= impl->max_concurrency; ++batch_size) {
+-                impl->graph_allowance_bytes =
+-                    checked_add(impl->graph_allowance_bytes, class_allowance(batch_size),
+-                                "DFlash exact-b graph allowance");
++                impl->graph_allowance_bytes = checked_add(
++                    impl->graph_allowance_bytes, class_allowance(batch_size, impl->draft_window),
++                    "DFlash exact-b graph allowance");
++                if (impl->verify_window != 0) {
++                    impl->graph_allowance_bytes = checked_add(
++                        impl->graph_allowance_bytes,
++                        class_allowance(batch_size, impl->verify_window),
++                        "DFlash copy-round graph allowance");
++                }
+             }
+         }
+     }
+@@ -865,6 +901,7 @@ std::unique_ptr<qwen3_6::detail::SequencePlannerImpl<Variant>>
+ make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
+                            WeightsProfile weights_profile) {
+     validate_target_options(device, options);
++    const NgramOptions ngram = effective_ngram_options(options.speculative);
+     SequencePlanningInputs inputs{
+         .weights_profile     = weights_profile,
+         .capacity            = options.max_context,
+@@ -873,19 +910,17 @@ make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
+         .draft_window        = options.speculative.draft_tokens,
+         // With n-gram chaining the round verifies the wider window V when a row's pool extension
+         // reaches the margin, so the planner materializes the wide graph family and record planes;
+-        // without it the MTP verify window stays at the MTP depth K.
+-        .verify_window       = options.speculative.backend == SpeculativeBackend::Mtp
+-                                   ? (options.speculative.ngram.mode != NgramDraftMode::Off
+-                                          ? options.speculative.ngram.max_drafts
+-                                          : options.speculative.draft_tokens)
++        // without it the MTP verify window stays at the MTP depth K. DFlash2 copy rounds use the
++        // same window; every other plan has none.
++        .verify_window       = ngram.mode != NgramDraftMode::Off ? ngram.max_drafts
++                               : options.speculative.backend == SpeculativeBackend::Mtp
++                                   ? options.speculative.draft_tokens
+                                    : 0U,
+         .turn_checkpoint_ring = options.turn_checkpoint_ring,
+         .speculative_backend = options.speculative.backend,
+         .kv_storage          = options.kv_cache,
+         .proposal_head       = options.speculative.proposal_head,
+-        .ngram               = options.speculative.backend == SpeculativeBackend::Mtp
+-                                   ? options.speculative.ngram
+-                                   : NgramOptions{.mode = NgramDraftMode::Off},
++        .ngram               = ngram,
+         .features            = qwen3_6::startup_features(options),
+         .use_cuda_graph      = options.use_cuda_graph,
+         .causal_scoring      = options.purpose == EnginePurpose::CausalScoring,
+diff --git a/src/targets/qwen3_6/impl/runtime/ngram_policy.h b/src/targets/qwen3_6/impl/runtime/ngram_policy.h
+index c019954..bc1774e 100644
+--- a/src/targets/qwen3_6/impl/runtime/ngram_policy.h
++++ b/src/targets/qwen3_6/impl/runtime/ngram_policy.h
+@@ -60,6 +60,44 @@ inline constexpr std::uint32_t kNgramWideRoundMargin = 8;
+     return wide ? verify_window : depth;
+ }
+ 
++/**
++ * Copy rounds (DFlash2): the shortest pool continuation that replaces a drafter round. The pool
++ * walks on until its first miss, so a real match nearly always fills V; a continuation shorter than
++ * the drafter's own proposal leaves the round to the drafter.
++ */
++[[nodiscard]] inline std::uint32_t ngram_copy_minimum_drafts(std::uint32_t depth,
++                                                             std::uint32_t min_drafts) noexcept {
++    return std::max(depth, min_drafts);
++}
++
++/**
++ * Per-request brake on copy rounds. A copy that keeps fewer than half of the drafter's K drafts is
++ * a loss: the next 1, 2, 4, ... kMaximumCooldown rounds go to the drafter. One good copy clears it.
++ */
++class NgramCopyBackoff {
++public:
++    static constexpr std::uint32_t kMaximumCooldown = 16;
++
++    [[nodiscard]] bool ready() const noexcept { return cooldown_ == 0; }
++
++    void observe_drafter_round() noexcept {
++        if (cooldown_ != 0) { --cooldown_; }
++    }
++
++    void observe_copy_round(std::uint32_t accepted, std::uint32_t depth) noexcept {
++        if (2U * accepted >= depth) {
++            penalty_ = 0;
++            return;
++        }
++        penalty_  = penalty_ == 0 ? 1U : std::min(2U * penalty_, kMaximumCooldown);
++        cooldown_ = penalty_;
++    }
++
++private:
++    std::uint32_t cooldown_ = 0;
++    std::uint32_t penalty_  = 0;
++};
++
+ struct DraftSourceCounts {
+     std::uint32_t mtp_drafted    = 0;
+     std::uint32_t mtp_accepted   = 0;
+diff --git a/src/targets/qwen3_6/impl/runtime/program.h b/src/targets/qwen3_6/impl/runtime/program.h
+index 000f13e..d30703f 100644
+--- a/src/targets/qwen3_6/impl/runtime/program.h
++++ b/src/targets/qwen3_6/impl/runtime/program.h
+@@ -15,6 +15,7 @@
+ #include "targets/qwen3_6/impl/runtime/host_kv_extent_store.h"
+ #include "targets/qwen3_6/impl/runtime/logical_kv_store.h"
+ #include "targets/qwen3_6/impl/runtime/state_image_store.h"
++#include "targets/qwen3_6/impl/runtime/ngram_policy.h"
+ #include "targets/qwen3_6/impl/runtime/ngram_pool.h"
+ #include "targets/qwen3_6/impl/runtime/prefix_identity.h"
+ #include "targets/qwen3_6/impl/runtime/resource_projection.h"
+@@ -478,6 +479,7 @@ struct RequestControl {
+     ops::SamplingConfig sampling_host;
+     GenerationTimings timings;
+     SpeculativeStats speculative_stats;
++    qwen3_6::NgramCopyBackoff copy_backoff;
+     detail::PhysicalResources active_resources;
+     detail::PhysicalResources optional_resources;
+     bool publish_continuation = true;
+@@ -644,10 +646,12 @@ public:
+     const std::uint32_t shared_prefix_capacity;
+     const std::uint32_t prefill_chunk;
+     const std::uint32_t draft_window;
+-    // MTP only: the widest verify window V and the width of the round in flight (read at
+-    // commit).
++    // The widest verify window V (MTP, and DFlash2 with copy rounds; 0 otherwise), then the width
++    // and kind of the round in flight (read at commit).
+     const std::uint32_t verify_window;
+-    std::uint32_t mtp_round_width = 0;
++    std::uint32_t mtp_round_width    = 0;
++    std::uint32_t dflash_round_width = 0;
++    bool dflash_round_copied         = false;
+     const NgramOptions ngram;
+     // Shared by every lane of this Program; only the Engine worker mutates it.
+     std::optional<qwen3_6::NgramDraftPool> ngram_pool;
+@@ -683,7 +687,7 @@ public:
+     std::unique_ptr<StateImageStore> state_store;
+     std::optional<GdnReplayRecords> replay_records;
+     std::optional<ops::GdnReplayFoldPlan> replay_fold;
+-    // Narrow-width views of the same planes when the verify window exceeds the MTP depth.
++    // Narrow-width views of the same planes when the verify window exceeds the draft window K.
+     std::optional<GdnReplayRecords> narrow_replay_records;
+     std::optional<ops::GdnReplayFoldPlan> narrow_replay_fold;
+     std::optional<DFlashPersistentState> dflash;
+@@ -705,6 +709,7 @@ public:
+     DecodeGraphFamily mtp_graphs;
+     DecodeGraphFamily mtp_wide_graphs;
+     DecodeGraphFamily dflash_graphs;
++    DecodeGraphFamily dflash_copy_graphs;
+ 
+     PinnedHostBuffer round_host;
+     std::optional<PinnedHostBuffer> score_logprobs_host;
+diff --git a/src/targets/qwen3_6/impl/runtime/program_impl.h b/src/targets/qwen3_6/impl/runtime/program_impl.h
+index a46469b..54506cc 100644
+--- a/src/targets/qwen3_6/impl/runtime/program_impl.h
++++ b/src/targets/qwen3_6/impl/runtime/program_impl.h
+@@ -992,6 +992,10 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
+     if (io.dflash_decode.has_value() != is_masked_draft_backend(speculative_backend)) {
+         throw std::logic_error("DFlash decode frame does not match the sequence plan");
+     }
++    if (io.dflash_copy_decode.has_value() !=
++        (is_masked_draft_backend(speculative_backend) && verify_window != 0)) {
++        throw std::logic_error("DFlash copy-round frame does not match the sequence plan");
++    }
+     prefill_hidden = plan.persistent.prefill_hidden.bind(backing);
+     if (plan.persistent.score_hidden) {
+         score_hidden = plan.persistent.score_hidden->bind(backing);
+@@ -10313,8 +10317,16 @@ runtime::ExecutionTiming ProgramImplCore::resolve_pending_raw(
+     }
+ 
+     // The fold reads the records through the view of the round's width.
+-    const ops::GdnReplayFoldPlan& fold = round_replay_fold(
+-        speculative_backend == SpeculativeBackend::Mtp ? mtp_round_width : draft_window + 1U);
++    const std::uint32_t round_width =
++        speculative_backend == SpeculativeBackend::Mtp ? mtp_round_width : dflash_round_width;
++    const ops::GdnReplayFoldPlan& fold = round_replay_fold(round_width);
++    const bool dflash_copy_round =
++        is_masked_draft_backend(speculative_backend) && dflash_round_copied;
++    // Decode graphs append at most K+1 pending feature columns, so a row that ends here or that a
++    // wider copy round advanced further settles its drafter context now.
++    const auto appends_context_now = [&](std::size_t row) {
++        return !cancelled[row] && (terminal[row] || accepted_tokens[row] > draft_window + 1U);
++    };
+ 
+     std::array<ops::GdnReplayFoldRow, kMaximumConcurrency> fold_rows{};
+     std::array<std::int32_t, kMaximumConcurrency> hidden_selectors{};
+@@ -10356,8 +10368,10 @@ runtime::ExecutionTiming ProgramImplCore::resolve_pending_raw(
+         hidden_selectors[row] =
+             static_cast<std::int32_t>(partial_terminal ? committed - 1U : pending.produced - 1U);
+         needs_hidden_correction = needs_hidden_correction || partial_terminal;
+-        needs_sync              = needs_sync || cancelled[row] != 0 || terminal[row] != 0 ||
+-                     sequence.state.fork_pending;
++        // The context append reuses the pinned decode ingress, which the next round rewrites.
++        needs_sync = needs_sync || cancelled[row] != 0 || terminal[row] != 0 ||
++                     sequence.state.fork_pending ||
++                     (is_masked_draft_backend(speculative_backend) && appends_context_now(row));
+     }
+     needs_sync = needs_sync || needs_hidden_correction;
+ 
+@@ -10367,8 +10381,9 @@ runtime::ExecutionTiming ProgramImplCore::resolve_pending_raw(
+         fold.execute(std::span<const ops::GdnReplayFoldRow>(fold_rows.data(), lanes.size()),
+                      device.stream);
+ 
+-        // Sparse acceptance reads counts. Publish only the prefix licensed by the Frontend.
+-        if (speculative_backend == SpeculativeBackend::DFlash2) {
++        // Sparse acceptance reads counts. Publish only the prefix licensed by the Frontend. A copy
++        // round's deterministic-draft acceptance has already counted its tokens on the device.
++        if (speculative_backend == SpeculativeBackend::DFlash2 && !dflash_copy_round) {
+             for (std::size_t row = 0; row < lanes.size(); ++row) {
+                 if (cancelled[row] || !requests[lanes[row]].sampling_host.token_counts) {
+                     continue;
+@@ -10397,10 +10412,11 @@ runtime::ExecutionTiming ProgramImplCore::resolve_pending_raw(
+                 selected     = frame.target_continuation_hidden.slice(1, 0, batch);
+                 destinations = frame.state_destination_slots.slice(0, 0, batch);
+             } else if (is_masked_draft_backend(speculative_backend) && io.dflash_decode) {
+-                qwen3_6::DFlashDecodeState& frame = *io.dflash_decode;
+-                selector_tensor                   = frame.proposal_extents.slice(0, 0, batch);
+-                hidden                            = frame.target_hidden.slice(2, 0, batch);
+-                selected     = frame.target_continuation_hidden.slice(1, 0, batch);
++                qwen3_6::DFlashDecodeState& frame =
++                    dflash_copy_round ? *io.dflash_copy_decode : *io.dflash_decode;
++                selector_tensor = frame.proposal_extents.slice(0, 0, batch);
++                hidden          = frame.target_hidden.slice(2, 0, batch);
++                selected        = frame.target_continuation_hidden.slice(1, 0, batch);
+                 destinations = frame.state_destination_slots.slice(0, 0, batch);
+             } else {
+                 throw std::logic_error("partial speculative commit has no target frame");
+@@ -10420,7 +10436,7 @@ runtime::ExecutionTiming ProgramImplCore::resolve_pending_raw(
+             std::array<std::uint32_t, kMaximumConcurrency> append_counts{};
+             std::size_t append_size = 0;
+             for (std::size_t row = 0; row < lanes.size(); ++row) {
+-                if (!cancelled[row] && terminal[row]) {
++                if (appends_context_now(row)) {
+                     append_lanes[append_size]  = lanes[row];
+                     append_starts[append_size] = requests[lanes[row]].pending.base_E;
+                     append_counts[append_size] = accepted_tokens[row];
+@@ -10453,8 +10469,7 @@ runtime::ExecutionTiming ProgramImplCore::resolve_pending_raw(
+     }
+ 
+     const double tail_seconds = std::chrono::duration<double>(Clock::now() - tail_started).count();
+-    const std::uint32_t width =
+-        speculative_backend == SpeculativeBackend::Mtp ? mtp_round_width : draft_window + 1U;
++    const std::uint32_t width = round_width;
+     try {
+         for (std::size_t row = 0; row < lanes.size(); ++row) {
+             SequenceState& sequence = active_sequence(lanes[row]);
+@@ -10497,7 +10512,7 @@ runtime::ExecutionTiming ProgramImplCore::resolve_pending_raw(
+                 }
+             } else {
+                 sequence.dflash_context_frontier =
+-                    terminal[row] ? sequence.execution_frontier : pending.base_E;
++                    appends_context_now(row) ? sequence.execution_frontier : pending.base_E;
+             }
+ 
+             commit_sequence_kv(sequence, sequence.text_kv_valid, backend_kv_valid(sequence));
+@@ -11507,50 +11522,62 @@ void ProgramImplCore::prepare_graphs() {
+         }
+     }
+     if (is_masked_draft_backend(speculative_backend)) {
+-        const auto batch_one_profiles = dflash_graph_profiles(capacity, draft_window, 1);
+-        validate_graph_profiles(batch_one_profiles, capacity - 1, "DFlash");
+-        schedule::DFlashBatchContext dflash_state{execution_core(),
+-                                                  decoder->text_kv,
+-                                                  *dflash,
+-                                                  *io.dflash_decode,
+-                                                  *dflash_host_ingress,
+-                                                  *dflash_host_egress,
+-                                                  state_images->continuation_hidden_store()};
+-        const GraphExecutionProfile code_warm = batch_one_profiles.front();
+-        const ops::CausalAttentionExecutionEnvelope code_warm_target{
+-            1, static_cast<std::uint32_t>(std::min<std::uint64_t>(
+-                   capacity, static_cast<std::uint64_t>(code_warm.max) + draft_window + 1ULL))};
+-        prepare_representative(code_warm.min, 1);
+-        device.synchronize();
+-        schedule::dflash_decode_batch(dflash_state, 1, draft_window,
+-                                      dflash_envelopes(code_warm.min, code_warm.max, draft_window),
+-                                      code_warm_target, nullptr);
+-        device.synchronize();
+-
+-        dflash_graphs.profiles.reserve(batch_one_profiles.size() * max_concurrency);
+-        for (std::uint32_t batch_size = 1; batch_size <= max_concurrency; ++batch_size) {
+-            const auto planned_profiles =
+-                batch_size == 1 ? batch_one_profiles
+-                                : dflash_graph_profiles(capacity, draft_window, batch_size);
+-            validate_graph_profiles(planned_profiles, capacity - 1, "DFlash");
+-            for (const GraphExecutionProfile planned : planned_profiles) {
+-                dflash_graphs.profiles.emplace_back();
+-                DecodeGraphProfile& profile    = dflash_graphs.profiles.back();
+-                profile.batch_size             = batch_size;
+-                profile.min_execution_frontier = planned.min;
+-                profile.max_execution_frontier = planned.max;
+-                profile.topology_class =
+-                    planned.topology_class * max_concurrency + (batch_size - 1U);
+-                const ops::CausalAttentionExecutionEnvelope target_envelope{
++        // One family per round kind: the drafter round at K and, with copy rounds, the host-draft
++        // round at V. Separate families keep both executables installed across alternating rounds.
++        const auto capture_family = [&](DecodeGraphFamily& family,
++                                        qwen3_6::DFlashDecodeState& frame,
++                                        std::uint32_t round_drafts, bool host_drafts) {
++            schedule::DFlashBatchContext dflash_state{execution_core(),
++                                                      decoder->text_kv,
++                                                      *dflash,
++                                                      frame,
++                                                      *dflash_host_ingress,
++                                                      *dflash_host_egress,
++                                                      state_images->continuation_hidden_store(),
++                                                      draft_window + 1U,
++                                                      host_drafts};
++            dflash_state.execution.replay_records = round_replay_records(round_drafts + 1U);
++            const auto target_envelope = [&](const GraphExecutionProfile& planned) {
++                return ops::CausalAttentionExecutionEnvelope{
+                     1,
+                     static_cast<std::uint32_t>(std::min<std::uint64_t>(
+-                        capacity, static_cast<std::uint64_t>(planned.max) + draft_window + 1ULL))};
++                        capacity, static_cast<std::uint64_t>(planned.max) + round_drafts + 1ULL))};
++            };
++            const auto batch_one_profiles = dflash_graph_profiles(capacity, round_drafts, 1);
++            validate_graph_profiles(batch_one_profiles, capacity - 1, "DFlash");
++            const GraphExecutionProfile code_warm = batch_one_profiles.front();
++            prepare_representative(code_warm.min, 1);
++            device.synchronize();
++            schedule::dflash_decode_batch(
++                dflash_state, 1, round_drafts,
++                dflash_envelopes(code_warm.min, code_warm.max, draft_window),
++                target_envelope(code_warm), nullptr);
++            device.synchronize();
+ 
+-                schedule::capture_dflash_decode_batch(
+-                    dflash_state, static_cast<std::int32_t>(batch_size), draft_window,
+-                    dflash_envelopes(planned.min, planned.max, draft_window), target_envelope,
+-                    profile.definition);
++            family.profiles.reserve(batch_one_profiles.size() * max_concurrency);
++            for (std::uint32_t batch_size = 1; batch_size <= max_concurrency; ++batch_size) {
++                const auto planned_profiles =
++                    batch_size == 1 ? batch_one_profiles
++                                    : dflash_graph_profiles(capacity, round_drafts, batch_size);
++                validate_graph_profiles(planned_profiles, capacity - 1, "DFlash");
++                for (const GraphExecutionProfile planned : planned_profiles) {
++                    family.profiles.emplace_back();
++                    DecodeGraphProfile& profile    = family.profiles.back();
++                    profile.batch_size             = batch_size;
++                    profile.min_execution_frontier = planned.min;
++                    profile.max_execution_frontier = planned.max;
++                    profile.topology_class =
++                        planned.topology_class * max_concurrency + (batch_size - 1U);
++                    schedule::capture_dflash_decode_batch(
++                        dflash_state, static_cast<std::int32_t>(batch_size), round_drafts,
++                        dflash_envelopes(planned.min, planned.max, draft_window),
++                        target_envelope(planned), profile.definition);
++                }
+             }
++        };
++        capture_family(dflash_graphs, *io.dflash_decode, draft_window, false);
++        if (io.dflash_copy_decode) {
++            capture_family(dflash_copy_graphs, *io.dflash_copy_decode, verify_window, true);
+         }
+     }
+ 
+@@ -11565,6 +11592,10 @@ void ProgramImplCore::prepare_graphs() {
+     }
+     if (is_masked_draft_backend(speculative_backend)) {
+         instantiate_graph_family(dflash_graphs, "DFlash", device, prepare_representative);
++        if (!dflash_copy_graphs.profiles.empty()) {
++            instantiate_graph_family(dflash_copy_graphs, "DFlash copy", device,
++                                     prepare_representative);
++        }
+     }
+ 
+     clear_stable_controls();
+@@ -11609,15 +11640,15 @@ void ProgramImplCore::install_sampling(SequenceState& sequence, RequestControl&
+     Tensor counts = token_counts.slice(1, static_cast<std::int32_t>(sequence.lane), 1)
+                         .view({TextConfig::token_domain});
+     request.sampling_host     = config;
+-    // MTP rounds can verify up to V drafts, so acceptance is counted over the verify window.
+-    const std::uint32_t verified_positions =
+-        speculative_backend == SpeculativeBackend::Mtp ? verify_window : draft_window;
++    request.copy_backoff      = {};
++    // N-gram rounds can verify up to V drafts, so acceptance is counted over the verify window.
++    const std::uint32_t verified_positions = std::max(draft_window, verify_window);
+     request.speculative_stats = SpeculativeStats{
+         .backend               = speculative_backend,
+         .enabled               = speculative_backend != SpeculativeBackend::None,
+         .draft_window          = draft_window,
+         .accepted_per_position = std::vector<std::uint64_t>(verified_positions, 0),
+-        .verify_window         = speculative_backend == SpeculativeBackend::Mtp ? verify_window : 0U,
++        .verify_window         = verify_window,
+     };
+     const bool penalties = request.sampling_host.presence_penalty != 0.0F ||
+                            request.sampling_host.frequency_penalty != 0.0F;
+@@ -11657,12 +11688,13 @@ void ProgramImplCore::enqueue_dflash_context_append(std::span<const std::uint32_
+         throw std::logic_error("DFlash context append has invalid membership");
+     }
+ 
+-    std::uint32_t minimum_count = draft_window + 1U;
+-    std::uint32_t maximum_count = 0;
+-    *dflash_host_ingress        = {};
++    const std::uint32_t maximum_columns = std::max(draft_window, verify_window) + 1U;
++    std::uint32_t minimum_count         = maximum_columns;
++    std::uint32_t maximum_count         = 0;
++    *dflash_host_ingress                = {};
+     for (std::size_t row = 0; row < lanes.size(); ++row) {
+         const std::uint32_t lane = lanes[row];
+-        if (lane >= max_concurrency || counts[row] == 0 || counts[row] > draft_window + 1U ||
++        if (lane >= max_concurrency || counts[row] == 0 || counts[row] > maximum_columns ||
+             std::find(lanes.begin(), lanes.begin() + static_cast<std::ptrdiff_t>(row), lane) !=
+                 lanes.begin() + static_cast<std::ptrdiff_t>(row)) {
+             throw std::logic_error("DFlash context append contains an invalid row");
+@@ -11708,15 +11740,17 @@ void ProgramImplCore::enqueue_dflash_context_append(std::span<const std::uint32_
+     Tensor device_starts            = frame.context_frontiers.slice(0, 0, batch);
+     Tensor device_ends              = frame.execution_frontiers.slice(0, 0, batch);
+     Tensor table_rows               = frame.dflash_kv_table_rows.slice(0, 0, batch);
+-    Tensor positions                = frame.append_positions.slice(1, 0, batch);
+-    Tensor device_counts            = frame.append_counts.slice(0, 0, batch);
++    // Only a wider copy round leaves more than K+1 columns; its storage is planned at V+1.
++    const auto columns = static_cast<std::int32_t>(
++        maximum_count > draft_window + 1U ? maximum_columns : draft_window + 1U);
++    Tensor positions(frame.append_positions.data, DType::I32, {columns, batch});
++    Tensor device_counts = frame.append_counts.slice(0, 0, batch);
+ 
+     work.reset();
+-    Tensor features =
+-        work.alloc(DType::BF16, {DFlashConfig::feature_rows,
+-                                 static_cast<std::int32_t>(draft_window + 1U), batch});
+-    ops::prepare_ragged_prefix(dflash->pending_features, active_lane_tensor, device_starts,
+-                               device_ends, features, positions, device_counts, device.stream);
++    Tensor features = work.alloc(DType::BF16, {DFlashConfig::feature_rows, columns, batch});
++    ops::prepare_ragged_prefix(dflash->pending_features.slice(1, 0, columns), active_lane_tensor,
++                               device_starts, device_ends, features, positions, device_counts,
++                               device.stream);
+ 
+     schedule::DFlashAppendContext state{{device, model, work, state_images->linear(),
+                                          replay_records ? &*replay_records : nullptr, io,
+@@ -12423,9 +12457,7 @@ ProgramImplCore::decode_dflash_batch(std::span<const std::uint32_t> lanes,
+         throw std::invalid_argument("DFlash batch membership is invalid");
+     }
+ 
+-    const std::uint32_t width           = draft_window + 1U;
+-    std::uint32_t maximum_frontier      = 0;
+-    std::uint32_t maximum_target_tokens = 1;
++    std::uint32_t maximum_frontier = 0;
+     for (std::size_t row = 0; row < lanes.size(); ++row) {
+         const std::uint32_t lane = lanes[row];
+         if (lane >= max_concurrency ||
+@@ -12443,22 +12475,58 @@ ProgramImplCore::decode_dflash_batch(std::span<const std::uint32_t> lanes,
+             sequence.execution_frontier >= capacity ||
+             sequence.text_kv_valid != sequence.execution_frontier ||
+             sequence.dflash_context_frontier > sequence.execution_frontier ||
+-            sequence.execution_frontier - sequence.dflash_context_frontier > width ||
++            sequence.execution_frontier - sequence.dflash_context_frontier > draft_window + 1U ||
+             sequence.ledger_frontier != sequence.execution_frontier + 1 ||
+             sequence.ledger.size() != sequence.ledger_frontier ||
+             sequence.prefix_identity.size() != sequence.ledger_frontier ||
+             sequence.prefix_digests.size() != sequence.ledger_frontier) {
+             throw std::logic_error("DFlash batch row is not decode-ready");
+         }
++        maximum_frontier = std::max(maximum_frontier, sequence.execution_frontier);
++    }
++
++    // A copy round verifies the pool's continuation of every row's ledger at the window V and skips
++    // the drafter. Every row needs a long continuation; otherwise the drafter round runs unchanged
++    // at K.
++    const auto row_room = [&](std::size_t row) {
+         const std::uint32_t max_by_budget = budgets[row].generated_tokens_remaining > 1
+                                                 ? budgets[row].generated_tokens_remaining - 1U
+                                                 : 0U;
+-        const std::uint32_t extent =
+-            std::min({draft_window, max_by_budget, capacity - sequence.execution_frontier - 1U});
+-        maximum_frontier = std::max(maximum_frontier, sequence.execution_frontier);
++        return std::min(max_by_budget,
++                        capacity - active_sequence(lanes[row]).execution_frontier - 1U);
++    };
++    std::array<TokenId, kMaximumConcurrency * qwen3_6::kDFlashDecodeMaximumDrafts> copy_drafts{};
++    std::array<std::uint32_t, kMaximumConcurrency> row_extents{};
++    bool copy_round = ngram_pool.has_value();
++    if (ngram_pool) {
++        const std::uint32_t minimum =
++            qwen3_6::ngram_copy_minimum_drafts(draft_window, ngram.min_drafts);
++        for (std::size_t row = 0; row < lanes.size(); ++row) {
++            SequenceState& sequence = active_sequence(lanes[row]);
++            ngram_pool->observe(sequence.ledger, sequence.ngram_observed);
++            sequence.ngram_observed = sequence.ledger.size();
++            if (!copy_round || !requests[lanes[row]].copy_backoff.ready()) {
++                copy_round = false;
++                continue;
++            }
++            const std::span<TokenId> drafts(
++                copy_drafts.data() + row * qwen3_6::kDFlashDecodeMaximumDrafts, verify_window);
++            row_extents[row] =
++                std::min(static_cast<std::uint32_t>(ngram_pool->propose(sequence.ledger, drafts)),
++                         row_room(row));
++            copy_round = row_extents[row] >= minimum;
++        }
++    }
++    const std::uint32_t round_drafts    = copy_round ? verify_window : draft_window;
++    const std::uint32_t width           = round_drafts + 1U;
++    std::uint32_t maximum_target_tokens = 1;
++    for (std::size_t row = 0; row < lanes.size(); ++row) {
++        if (!copy_round) { row_extents[row] = std::min(draft_window, row_room(row)); }
+         maximum_target_tokens =
+-            std::max(maximum_target_tokens, sequence.execution_frontier + extent + 1U);
++            std::max(maximum_target_tokens,
++                     active_sequence(lanes[row]).execution_frontier + row_extents[row] + 1U);
+     }
++    DecodeGraphFamily& graph_family = copy_round ? dflash_copy_graphs : dflash_graphs;
+ 
+     const auto started = Clock::now();
+     try {
+@@ -12470,33 +12538,38 @@ ProgramImplCore::decode_dflash_batch(std::span<const std::uint32_t> lanes,
+         ops::CausalAttentionExecutionEnvelope target_envelope{1, maximum_target_tokens};
+         if (use_cuda_graph) {
+             DecodeGraphProfile& profile =
+-                select_graph_profile(dflash_graphs, static_cast<std::uint32_t>(lanes.size()),
++                select_graph_profile(graph_family, static_cast<std::uint32_t>(lanes.size()),
+                                      maximum_frontier, "DFlash batch");
+-            executable      = &install_graph_profile(dflash_graphs, profile, "DFlash batch");
++            executable      = &install_graph_profile(graph_family, profile, "DFlash batch");
+             envelopes       = dflash_envelopes(profile.min_execution_frontier,
+                                                profile.max_execution_frontier, draft_window);
+             target_envelope = {
+                 1, static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                        capacity, static_cast<std::uint64_t>(profile.max_execution_frontier) +
+-                                     draft_window + 1ULL))};
++                                     round_drafts + 1ULL))};
+         }
+ 
+         for (std::size_t row = 0; row < lanes.size(); ++row) {
+             SequenceState& sequence           = active_sequence(lanes[row]);
+             const RequestControl& request     = requests[lanes[row]];
+             const std::uint32_t frontier      = sequence.execution_frontier;
+-            const std::uint32_t max_by_budget = budgets[row].generated_tokens_remaining > 1
+-                                                    ? budgets[row].generated_tokens_remaining - 1U
+-                                                    : 0U;
+-            const std::uint32_t extent =
+-                std::min({draft_window, max_by_budget, capacity - frontier - 1U});
++            const std::uint32_t extent        = row_extents[row];
+             dflash_host_ingress->anchors[row] = sequence.ledger.back();
++            if (copy_round) {
++                for (std::uint32_t step = 0; step < round_drafts; ++step) {
++                    dflash_host_ingress->host_drafts[row * round_drafts + step] =
++                        step < extent
++                            ? copy_drafts[row * qwen3_6::kDFlashDecodeMaximumDrafts + step]
++                            : sequence.ledger.back();
++                }
++            }
+             dflash_host_ingress->execution_frontiers[row] =
+                 checked_i32(frontier, "DFlash batch frontier");
+             dflash_host_ingress->context_frontiers[row] =
+                 checked_i32(sequence.dflash_context_frontier, "DFlash context frontier");
+-            dflash_host_ingress->proposal_valid_columns[row] = static_cast<std::int32_t>(width);
+-            dflash_host_ingress->proposal_extents[row]       = static_cast<std::int32_t>(extent);
++            dflash_host_ingress->proposal_valid_columns[row] =
++                static_cast<std::int32_t>(draft_window + 1U);
++            dflash_host_ingress->proposal_extents[row] = static_cast<std::int32_t>(extent);
+             dflash_host_ingress->target_valid_columns[row] = static_cast<std::int32_t>(extent + 1U);
+             for (std::uint32_t column = 0; column < width; ++column) {
+                 const std::uint32_t position = frontier + std::min(column, extent);
+@@ -12516,20 +12589,23 @@ ProgramImplCore::decode_dflash_batch(std::span<const std::uint32_t> lanes,
+                                       backend_kv_cache() ? frontier : 0U);
+         }
+ 
+-        schedule::DFlashBatchContext schedule_state{{device, model, work, state_images->linear(),
+-                                                     replay_records ? &*replay_records : nullptr,
+-                                                     io, prefill_hidden, prefill_chunk,
+-                                                     proposal_head},
+-                                                    decoder->text_kv,
+-                                                    *dflash,
+-                                                    *io.dflash_decode,
+-                                                    *dflash_host_ingress,
+-                                                    *dflash_host_egress,
+-                                                    state_images->continuation_hidden_store()};
++        schedule::DFlashBatchContext schedule_state{
++            {device, model, work, state_images->linear(), round_replay_records(width), io,
++             prefill_hidden, prefill_chunk, proposal_head},
++            decoder->text_kv,
++            *dflash,
++            copy_round ? *io.dflash_copy_decode : *io.dflash_decode,
++            *dflash_host_ingress,
++            *dflash_host_egress,
++            state_images->continuation_hidden_store(),
++            draft_window + 1U,
++            copy_round};
+ 
+         mark_workspace_usage(workspace_plan.dflash_round);
++        dflash_round_width  = width;
++        dflash_round_copied = copy_round;
+         schedule::dflash_decode_batch(schedule_state, static_cast<std::int32_t>(lanes.size()),
+-                                      draft_window, envelopes, target_envelope, executable);
++                                      round_drafts, envelopes, target_envelope, executable);
+         submit_range.reset();
+         timing.begin_wait();
+         {
+@@ -12571,6 +12647,16 @@ ProgramImplCore::decode_dflash_batch(std::span<const std::uint32_t> lanes,
+                         1;
+                 }
+             }
++            if (copy_round) {
++                request.speculative_stats.wide_rounds += 1;
++                request.speculative_stats.ngram_drafted_tokens += extent;
++                request.speculative_stats.ngram_accepted_tokens +=
++                    static_cast<std::uint32_t>(accepted_i);
++                request.copy_backoff.observe_copy_round(static_cast<std::uint32_t>(accepted_i),
++                                                        draft_window);
++            } else {
++                request.copy_backoff.observe_drafter_round();
++            }
+             sequence.dflash_context_frontier = base_E;
+             request.pending                  = PendingCandidate{
+                                  .kind          = PendingKind::Speculative,
+diff --git a/src/targets/qwen3_6/impl/runtime/schedule.h b/src/targets/qwen3_6/impl/runtime/schedule.h
+index 3dc8c58..bed2491 100644
+--- a/src/targets/qwen3_6/impl/runtime/schedule.h
++++ b/src/targets/qwen3_6/impl/runtime/schedule.h
+@@ -83,6 +83,10 @@ struct DFlashBatchContext {
+     const qwen3_6::DFlashDecodeIngress& host_ingress;
+     qwen3_6::DFlashDecodeEgress& host_egress;
+     Tensor& continuation_hidden_store;
++    // Columns of target features the previous round may still owe the drafter; 0 means K+1.
++    std::uint32_t append_width = 0;
++    // Copy round: verify the ingress drafts and skip the drafter. Its context append still runs.
++    bool host_drafts = false;
+ };
+ 
+ struct DFlashAppendContext {
+@@ -192,6 +196,7 @@ void dflash_append_context(PrefillContext& state, const Tensor& features, const
+                            const Tensor& commit_counts, const Tensor& lanes,
+                            const Tensor& table_rows,
+                            ops::KVCacheAppendPrefixExecutionEnvelope envelope);
++// `k` is the round's draft count: the drafter's K, or V for a copy round.
+ void capture_dflash_decode_batch(DFlashBatchContext& state, std::int32_t batch_size,
+                                  std::uint32_t k, DFlashEnvelopes envelopes,
+                                  ops::CausalAttentionExecutionEnvelope target_envelope,
+diff --git a/src/targets/qwen3_6/impl/state/round_state.cpp b/src/targets/qwen3_6/impl/state/round_state.cpp
+index be13114..38e5b2d 100644
+--- a/src/targets/qwen3_6/impl/state/round_state.cpp
++++ b/src/targets/qwen3_6/impl/state/round_state.cpp
+@@ -34,13 +34,15 @@ void validate_spec(const RoundStateSpec& spec) {
+     if (spec.backend == SpeculativeBackend::Mtp && spec.draft_window > kMtpDecodeMaximumDrafts) {
+         throw std::invalid_argument("RoundState MTP draft window exceeds the decode frame domain");
+     }
+-    if (spec.backend == SpeculativeBackend::Mtp &&
++    static_assert(kDFlashDecodeMaximumDrafts == kMtpVerifyMaximumDrafts);
++    if ((spec.backend == SpeculativeBackend::Mtp || spec.backend == SpeculativeBackend::DFlash2) &&
+         ((spec.verify_window != 0 && spec.verify_window < spec.draft_window) ||
+          spec.verify_window > kMtpVerifyMaximumDrafts)) {
+-        throw std::invalid_argument("RoundState MTP verify window must be in [K,15]");
++        throw std::invalid_argument("RoundState verify window must be in [K,15]");
+     }
+-    if (spec.backend != SpeculativeBackend::Mtp && spec.verify_window != 0) {
+-        throw std::invalid_argument("RoundState verify window is an MTP control");
++    if (spec.backend != SpeculativeBackend::Mtp && spec.backend != SpeculativeBackend::DFlash2 &&
++        spec.verify_window != 0) {
++        throw std::invalid_argument("RoundState verify window is an MTP and DFlash2 control");
+     }
+     if (is_masked_draft_backend(spec.backend) &&
+         (spec.draft_window == 0 || spec.draft_window > kDFlashDecodeMaximumDrafts)) {
+@@ -133,8 +135,10 @@ void complete_round_state_layout(LayoutBuilder& builder, RoundStateLayout& layou
+                                             "RoundState drafts exceed int32");
+     // Decode verify buffers take the widest verify window; the prefill proposal keeps K.
+     const std::int32_t verify_columns = checked_i32(
+-        static_cast<std::uint64_t>(layout.spec.verify_window) + 1ULL,
+-        "RoundState MTP verify columns exceed int32");
++        static_cast<std::uint64_t>(
++            std::max(layout.spec.draft_window, layout.spec.verify_window)) +
++            1ULL,
++        "RoundState verify columns exceed int32");
+     const auto i32            = [&](std::int32_t count, const char* label) {
+         return add_tensor(builder, DType::I32, {count}, label);
+     };
+@@ -202,7 +206,7 @@ void complete_round_state_layout(LayoutBuilder& builder, RoundStateLayout& layou
+         decode.proposal_positions =
+             add_tensor(builder, DType::I32, {columns, batch}, "DFlash proposal positions");
+         decode.verify_positions =
+-            add_tensor(builder, DType::I32, {columns, batch}, "target verify cache positions");
++            add_tensor(builder, DType::I32, {verify_columns, batch}, "target verify cache positions");
+         if (layout.spec.backend == SpeculativeBackend::DFlash2) {
+             decode.candidate_ids =
+                 add_tensor(builder, DType::I32, {16, columns - 1, batch}, "DFlash2 candidate ids");
+@@ -210,19 +214,20 @@ void complete_round_state_layout(LayoutBuilder& builder, RoundStateLayout& layou
+                                            "DFlash2 sampled proposal q");
+         }
+         decode.append_positions =
+-            add_tensor(builder, DType::I32, {columns, batch}, "DFlash append positions");
++            add_tensor(builder, DType::I32, {verify_columns, batch}, "DFlash append positions");
+         decode.append_counts = add_tensor(builder, DType::I32, {batch}, "DFlash append counts");
+         decode.draft_tokens =
+             add_tensor(builder, DType::I32, {columns - 1, batch}, "DFlash proposal draft tokens");
+         decode.verify_ids =
+-            add_tensor(builder, DType::I32, {columns, batch}, "DFlash target verify ids");
++            add_tensor(builder, DType::I32, {verify_columns, batch}, "DFlash target verify ids");
+         decode.target_argmax =
+-            add_tensor(builder, DType::I32, {columns, batch}, "DFlash target argmax");
++            add_tensor(builder, DType::I32, {verify_columns, batch}, "DFlash target argmax");
+         decode.target_logits =
+-            add_tensor(builder, DType::BF16, {layout.spec.output_rows, columns, batch},
++            add_tensor(builder, DType::BF16, {layout.spec.output_rows, verify_columns, batch},
+                        "DFlash target logits");
+-        decode.target_hidden = add_tensor(
+-            builder, DType::BF16, {layout.spec.hidden, columns, batch}, "DFlash target hidden");
++        decode.target_hidden =
++            add_tensor(builder, DType::BF16, {layout.spec.hidden, verify_columns, batch},
++                       "DFlash target hidden");
+         decode.target_continuation_hidden = add_tensor(
+             builder, DType::BF16, {layout.spec.hidden, batch}, "DFlash target continuation hidden");
+     }
+@@ -319,16 +324,17 @@ MtpDecodeState::MtpDecodeState(DeviceSpan backing, const MtpDecodeStateLayout& l
+ }
+ 
+ DFlashDecodeState::DFlashDecodeState(DeviceSpan backing, const DFlashDecodeStateLayout& layout,
+-                                     std::uint32_t batch_capacity, std::uint32_t draft_window) {
+-    if (batch_capacity == 0 || batch_capacity > kMaximumConcurrency || draft_window == 0 ||
+-        draft_window > kDFlashDecodeMaximumDrafts) {
++                                     std::uint32_t batch_capacity, std::uint32_t round_drafts,
++                                     bool host_drafts) {
++    if (batch_capacity == 0 || batch_capacity > kMaximumConcurrency || round_drafts == 0 ||
++        round_drafts > kDFlashDecodeMaximumDrafts) {
+         throw std::invalid_argument(
+             "DFlash decode state dimensions are outside the supported domain");
+     }
+     static_assert(std::is_standard_layout_v<DFlashDecodeIngress>);
+     static_assert(std::is_standard_layout_v<DFlashDecodeEgress>);
+     const auto batch          = static_cast<std::int32_t>(batch_capacity);
+-    const auto drafts         = static_cast<std::int32_t>(draft_window);
++    const auto drafts         = static_cast<std::int32_t>(round_drafts);
+     const auto width          = drafts + 1;
+     ingress                   = layout.ingress.bind(backing);
+     egress                    = layout.egress.bind(backing);
+@@ -340,6 +346,16 @@ DFlashDecodeState::DFlashDecodeState(DeviceSpan backing, const DFlashDecodeState
+                                    std::initializer_list<std::int32_t> shape) {
+         return Tensor(static_cast<unsigned char*>(egress.data) + offset, dtype, shape);
+     };
++    // Regions hold the widest round; bind this frame's exact width over their start.
++    const auto round_tensor = [&](const TensorRegion& region,
++                                  std::initializer_list<std::int32_t> shape) {
++        const Tensor full = region.bind(backing);
++        Tensor view(full.data, full.dtype, shape);
++        if (view.bytes() > full.bytes()) {
++            throw std::logic_error("DFlash decode frame exceeds its planned verify window");
++        }
++        return view;
++    };
+     anchors = ingress_tensor(offsetof(DFlashDecodeIngress, anchors), DType::I32, {batch});
+     execution_frontiers =
+         ingress_tensor(offsetof(DFlashDecodeIngress, execution_frontiers), DType::I32, {batch});
+@@ -351,9 +367,7 @@ DFlashDecodeState::DFlashDecodeState(DeviceSpan backing, const DFlashDecodeState
+         ingress_tensor(offsetof(DFlashDecodeIngress, target_valid_columns), DType::I32, {batch});
+     proposal_valid_columns =
+         ingress_tensor(offsetof(DFlashDecodeIngress, proposal_valid_columns), DType::I32, {batch});
+-    verify_positions = layout.verify_positions.bind(backing);
+-    if (layout.candidate_ids) { candidate_ids = layout.candidate_ids->bind(backing); }
+-    if (layout.proposal_q) { proposal_q = layout.proposal_q->bind(backing); }
++    verify_positions = round_tensor(layout.verify_positions, {width, batch});
+     target_rope_positions = ingress_tensor(offsetof(DFlashDecodeIngress, target_rope_positions),
+                                            DType::I32, {width, batch});
+     text_kv_table_rows =
+@@ -373,15 +387,27 @@ DFlashDecodeState::DFlashDecodeState(DeviceSpan backing, const DFlashDecodeState
+         egress_tensor(offsetof(DFlashDecodeEgress, licensed_counts), DType::I32, {batch});
+     accepted_drafts =
+         egress_tensor(offsetof(DFlashDecodeEgress, accepted_drafts), DType::I32, {batch});
+-    proposal_ids               = layout.proposal_ids.bind(backing);
+-    proposal_positions         = layout.proposal_positions.bind(backing);
+-    append_positions           = layout.append_positions.bind(backing);
+-    append_counts              = layout.append_counts.bind(backing);
+-    draft_tokens               = layout.draft_tokens.bind(backing);
+-    verify_ids                 = layout.verify_ids.bind(backing);
+-    target_argmax              = layout.target_argmax.bind(backing);
+-    target_logits              = layout.target_logits.bind(backing);
+-    target_hidden              = layout.target_hidden.bind(backing);
++    if (host_drafts) {
++        draft_tokens = ingress_tensor(offsetof(DFlashDecodeIngress, host_drafts), DType::I32,
++                                      {drafts, batch});
++    } else {
++        if (layout.candidate_ids) { candidate_ids = layout.candidate_ids->bind(backing); }
++        if (layout.proposal_q) { proposal_q = layout.proposal_q->bind(backing); }
++        proposal_ids       = layout.proposal_ids.bind(backing);
++        proposal_positions = layout.proposal_positions.bind(backing);
++        draft_tokens       = layout.draft_tokens.bind(backing);
++        if (draft_tokens.ne[0] != drafts) {
++            throw std::logic_error("DFlash proposal storage does not match its draft window");
++        }
++    }
++    append_positions = round_tensor(layout.append_positions, {width, batch});
++    append_counts    = layout.append_counts.bind(backing);
++    verify_ids       = round_tensor(layout.verify_ids, {width, batch});
++    target_argmax    = round_tensor(layout.target_argmax, {width, batch});
++    target_logits =
++        round_tensor(layout.target_logits, {layout.target_logits.shape[0], width, batch});
++    target_hidden =
++        round_tensor(layout.target_hidden, {layout.target_hidden.shape[0], width, batch});
+     target_continuation_hidden = layout.target_continuation_hidden.bind(backing);
+ }
+ 
+@@ -406,6 +432,10 @@ RoundState::RoundState(DeviceSpan backing, const RoundStateLayout& layout) {
+     if (layout.dflash_decode) {
+         dflash_decode.emplace(backing, *layout.dflash_decode, layout.spec.batch_capacity,
+                               layout.spec.draft_window);
++        if (layout.spec.verify_window != 0) {
++            dflash_copy_decode.emplace(backing, *layout.dflash_decode, layout.spec.batch_capacity,
++                                       layout.spec.verify_window, true);
++        }
+     }
+ }
+ 
+diff --git a/tests/targets/qwen3_6/test_ngram_policy.cpp b/tests/targets/qwen3_6/test_ngram_policy.cpp
+index ad0d03f..90aa84b 100644
+--- a/tests/targets/qwen3_6/test_ngram_policy.cpp
++++ b/tests/targets/qwen3_6/test_ngram_policy.cpp
+@@ -13,6 +13,8 @@ using ninfer::TokenId;
+ using ninfer::targets::qwen3_6::chain_ngram_drafts;
+ using ninfer::targets::qwen3_6::draft_source_counts;
+ using ninfer::targets::qwen3_6::kNgramWideRoundMargin;
++using ninfer::targets::qwen3_6::NgramCopyBackoff;
++using ninfer::targets::qwen3_6::ngram_copy_minimum_drafts;
+ using ninfer::targets::qwen3_6::NgramDraftPool;
+ using ninfer::targets::qwen3_6::ngram_round_verify_drafts;
+ 
+@@ -146,6 +148,30 @@ void test_source_attribution() {
+           "acceptance beyond the extent must be rejected");
+ }
+ 
++// Copy rounds replace a drafter round only for a continuation at least as long as the drafter's own,
++// and a run of poor copies hands an exponentially growing number of rounds back to the drafter.
++void test_copy_round_policy() {
++    check(ngram_copy_minimum_drafts(7, 1) == 7, "a copy must cover the drafter's K");
++    check(ngram_copy_minimum_drafts(7, 12) == 12, "--ngram-min raises the copy threshold");
++
++    NgramCopyBackoff backoff;
++    check(backoff.ready(), "a new request may copy");
++    backoff.observe_copy_round(4, 7);
++    check(backoff.ready(), "a copy that keeps half of K is not penalized");
++    for (const std::uint32_t cooldown : {1U, 2U, 4U, 8U, 16U, 16U}) {
++        backoff.observe_copy_round(3, 7);
++        for (std::uint32_t round = 0; round < cooldown; ++round) {
++            check(!backoff.ready(), "a poor copy holds copies back for its whole cooldown");
++            backoff.observe_drafter_round();
++        }
++        check(backoff.ready(), "copies resume after the cooldown");
++    }
++    backoff.observe_copy_round(15, 7);
++    backoff.observe_copy_round(0, 7);
++    backoff.observe_drafter_round();
++    check(backoff.ready(), "a good copy resets the penalty to one round");
++}
++
+ // Direct pool contract: the same window observes and proposes, a different tag misses, and the
+ // encoded window rolls with the drafted tokens.
+ void test_pool_roundtrip() {
+@@ -193,6 +219,7 @@ int main() {
+     test_short_history_and_buffers();
+     test_round_width_policy();
+     test_source_attribution();
++    test_copy_round_policy();
+     test_pool_roundtrip();
+     if (failures != 0) {
+         std::cerr << failures << " n-gram policy check(s) failed\n";
+diff --git a/tests/targets/qwen3_6/test_runtime_mechanisms.cpp b/tests/targets/qwen3_6/test_runtime_mechanisms.cpp
+index a23b019..7b85363 100644
+--- a/tests/targets/qwen3_6/test_runtime_mechanisms.cpp
++++ b/tests/targets/qwen3_6/test_runtime_mechanisms.cpp
+@@ -208,6 +208,25 @@ void test_round_layout() {
+                wide.mtp_decode->ar_positions.shape[1] == 2,
+            "MTP verify window V=15 sizes the decode frame and keeps K-1 AR steps");
+ 
++    // DFlash2 copy rounds keep the proposal storage at K and size the verify frame at V+1.
++    ninfer::LayoutBuilder copy_builder;
++    q36::RoundStateLayout copy = q36::begin_round_state_layout(
++        copy_builder, q36::RoundStateSpec{.hidden        = 32,
++                                          .output_rows   = 128,
++                                          .draft_window  = 7,
++                                          .verify_window = 15,
++                                          .backend = ninfer::SpeculativeBackend::DFlash2});
++    q36::complete_round_state_layout(copy_builder, copy);
++    (void)copy_builder.finish(256);
++    expect(copy.dflash_decode.has_value() && copy.dflash_decode->draft_tokens.shape[0] == 7 &&
++               copy.dflash_decode->proposal_ids.shape[0] == 8 &&
++               copy.dflash_decode->proposal_q.has_value() &&
++               copy.dflash_decode->proposal_q->shape[1] == 7 &&
++               copy.dflash_decode->verify_ids.shape[0] == 16 &&
++               copy.dflash_decode->append_positions.shape[0] == 16 &&
++               copy.dflash_decode->target_hidden.shape[1] == 16,
++           "a DFlash2 verify window widens only the verify frame");
++
+     bool rejected = false;
+     try {
+         ninfer::LayoutBuilder bad_builder;
+@@ -233,7 +252,7 @@ void test_round_layout() {
+     } catch (const std::invalid_argument&) {
+         rejected = true;
+     }
+-    expect(rejected, "a non-MTP verify window is rejected");
++    expect(rejected, "a verify window without a draft backend is rejected");
+ }
+ 
+ void test_mtp_alignment() {
+diff --git a/tests/test_cli_options.cpp b/tests/test_cli_options.cpp
+index bc6605f..ef1553a 100644
+--- a/tests/test_cli_options.cpp
++++ b/tests/test_cli_options.cpp
+@@ -102,6 +102,18 @@ int main() {
+                "--draft-tokens", "6", "--ngram", "chain"});
+     failures += check(ngram_dflash2.speculative.ngram.mode == ninfer::NgramDraftMode::Off,
+                       "a non-MTP backend did not clear the n-gram chain");
++    const ninfer::cli::Options ngram_copy =
++        parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--spec", "dflash2",
++               "--draft-tokens", "7", "--ngram", "copy", "--ngram-n", "12"});
++    failures += check(ngram_copy.speculative.ngram.mode == ninfer::NgramDraftMode::Copy &&
++                          ngram_copy.speculative.ngram.max_drafts == 15 &&
++                          ngram_copy.speculative.ngram.match_tokens == 12,
++                      "CLI did not preserve DFlash2 copy rounds");
++    const ninfer::cli::Options ngram_narrow_copy =
++        parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--spec", "dflash2",
++               "--draft-tokens", "7", "--ngram", "copy", "--ngram-max", "7"});
++    failures += check(ngram_narrow_copy.speculative.ngram.max_drafts == 7,
++                      "a copy window equal to the DFlash2 draft count was not accepted");
+     for (const std::vector<std::string>& invalid : std::vector<std::vector<std::string>>{
+              {"--spec", "mtp", "--draft-tokens", "3", "--ngram", "chain", "--ngram-max", "5"},
+              {"--spec", "mtp", "--draft-tokens", "3", "--ngram", "chain", "--ngram-max", "16"},
+@@ -110,6 +122,9 @@ int main() {
+              {"--spec", "mtp", "--draft-tokens", "3", "--ngram", "chain", "--ngram-pool-mib", "0"},
+              {"--spec", "mtp", "--draft-tokens", "3", "--ngram", "off", "--ngram-max", "12"},
+              {"--spec", "mtp", "--draft-tokens", "3", "--ngram", "select"},
++             {"--spec", "mtp", "--draft-tokens", "3", "--ngram", "copy"},
++             {"--spec", "dflash2", "--draft-tokens", "7", "--ngram", "copy", "--ngram-max", "6"},
++             {"--spec", "dflash2", "--draft-tokens", "7", "--ngram", "copy", "--ngram-max", "16"},
+          }) {
+         std::vector<std::string> arguments{"ninfer-cli", "model.ninfer", "--prompt", "hello"};
+         arguments.insert(arguments.end(), invalid.begin(), invalid.end());
