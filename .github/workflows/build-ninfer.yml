@@ -1,0 +1,169 @@
+name: Build ninfer-serve (Windows, sm_89)
+
+# Builds one pinned commit of NInfer with the patches in ./parches and uploads the
+# program, its DLLs and their SHA256. Nothing is published outside this run's artifact.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  NINFER_REPO: yalding/ninfer-4080
+  NINFER_COMMIT: 3d11ab0fa5207d60334ceb364f42652041eacc06
+  VCPKG_COMMIT: 4bca8fd8654e5ba76f92661db7bfe954768ad8ef   # builtin-baseline of NInfer's vcpkg.json
+  CUDA_VERSION: 13.4.3
+  CUDA_MD5: d6b3021287b34a014416ff6e99388d06               # NVIDIA's published md5sum.txt
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 355
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Keep line endings unchanged
+        run: git config --global core.autocrlf false
+
+      - name: Get the patches
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Get NInfer at the pinned commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ${{ env.NINFER_REPO }}
+          ref: ${{ env.NINFER_COMMIT }}
+          path: src
+          persist-credentials: false
+
+      - name: Get vcpkg at the pinned commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: microsoft/vcpkg
+          ref: ${{ env.VCPKG_COMMIT }}
+          path: vcpkg
+          persist-credentials: false
+
+      - name: Apply the patches
+        run: |
+          $head = git -C src rev-parse HEAD
+          if ($head -ne $env:NINFER_COMMIT) { throw "Unexpected source commit $head" }
+          $patches = @(Get-ChildItem parches -Filter *.diff | Sort-Object Name)
+          if ($patches.Count -eq 0) { throw 'No patches found' }
+          foreach ($p in $patches) {
+            git -C src apply --verbose $p.FullName
+            if ($LASTEXITCODE -ne 0) { throw "Patch failed: $($p.Name)" }
+          }
+          git -C src diff --stat
+
+      - name: Install the CUDA toolkit parts the build needs
+        run: |
+          $short = ($env:CUDA_VERSION -split '\.')[0..1] -join '.'
+          $exe = Join-Path $env:RUNNER_TEMP 'cuda.exe'
+          $url = "https://developer.download.nvidia.com/compute/cuda/$env:CUDA_VERSION/network_installers/cuda_$($env:CUDA_VERSION)_windows_x86_64_network.exe"
+          Invoke-WebRequest -Uri $url -OutFile $exe
+          if ((Get-FileHash $exe -Algorithm MD5).Hash -ne $env:CUDA_MD5) { throw 'CUDA installer: wrong MD5' }
+          $sig = Get-AuthenticodeSignature $exe
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'NVIDIA') { throw 'CUDA installer: bad signature' }
+          $parts = 'nvcc', 'crt', 'nvvm', 'cudart', 'cublas', 'cublas_dev', 'nvtx', 'thrust', 'cuda_profiler_api' | ForEach-Object { "${_}_$short" }
+          $p = Start-Process $exe -ArgumentList (@('-s') + $parts) -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "CUDA installer failed ($($p.ExitCode))" }
+          $cuda = "$env:ProgramFiles\NVIDIA GPU Computing Toolkit\CUDA\v$short"
+          foreach ($f in 'bin\nvcc.exe', 'include\cuda_runtime.h', 'lib\x64\cudart_static.lib') {
+            if (-not (Test-Path (Join-Path $cuda $f))) { throw "Missing CUDA file: $f" }
+          }
+          "CUDA_PATH=$cuda" >> $env:GITHUB_ENV
+          "$cuda\bin" >> $env:GITHUB_PATH
+
+      - name: Load the Visual Studio 2022 compiler
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -version '[17.0,18.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'Visual Studio 2022 not found' }
+          $before = @{}
+          Get-ChildItem Env: | ForEach-Object { $before[$_.Name] = $_.Value }
+          $lines = cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set"
+          if ($LASTEXITCODE -ne 0) { throw 'vcvars64 failed' }
+          foreach ($l in $lines) {
+            if ($l -match '^([^=]+)=(.*)$' -and $Matches[1] -notin 'CUDA_PATH', 'VCPKG_ROOT' -and $before[$Matches[1]] -cne $Matches[2]) {
+              "$($Matches[1])=$($Matches[2])" >> $env:GITHUB_ENV
+            }
+          }
+
+      - name: Reuse FFmpeg and curl from an earlier run
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/AppData/Local/vcpkg/archives
+          key: vcpkg-${{ env.VCPKG_COMMIT }}-${{ hashFiles('src/vcpkg.json') }}
+
+      - name: Configure
+        run: |
+          & .\vcpkg\bootstrap-vcpkg.bat -disableMetrics
+          if ($LASTEXITCODE -ne 0) { throw 'vcpkg bootstrap failed' }
+          cmake -S src -B build -G Ninja -DCMAKE_BUILD_TYPE=Release `
+            "-DCMAKE_TOOLCHAIN_FILE=$pwd/vcpkg/scripts/buildsystems/vcpkg.cmake" `
+            -DVCPKG_TARGET_TRIPLET=x64-windows -DVCPKG_HOST_TRIPLET=x64-windows `
+            -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl `
+            "-DCMAKE_CUDA_COMPILER=$env:CUDA_PATH/bin/nvcc.exe" `
+            -DCMAKE_CUDA_ARCHITECTURES=89 `
+            -DNINFER_BUILD_APPS=ON -DBUILD_TESTING=ON -DNINFER_BUILD_BENCHMARKS=OFF
+          if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed' }
+
+      - name: Build
+        # -k 0 keeps going after an error, so one run shows every file that fails.
+        run: |
+          cmake --build build --parallel 4 --target ninfer-serve ninfer_tool_call_parser_test ninfer_openai_schema_test ninfer_serve_options_test -- -k 0 2>&1 |
+            Tee-Object -FilePath build.log
+          if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+
+      - name: Collect the program and its DLLs
+        run: |
+          New-Item -ItemType Directory -Force out\licencias | Out-Null
+          Copy-Item build\apps\ninfer-serve.exe out
+          Copy-Item build\vcpkg_installed\x64-windows\bin\*.dll out
+          $crt = Get-ChildItem "$env:VCToolsRedistDir\x64" -Directory -Filter 'Microsoft.VC*.CRT' | Select-Object -First 1
+          if (-not $crt) { throw 'MSVC runtime not found' }
+          Copy-Item "$($crt.FullName)\*.dll" out
+          Copy-Item src\LICENSE out\licencias\ninfer.txt
+          Get-ChildItem build\vcpkg_installed\x64-windows\share -Directory | ForEach-Object {
+            $c = Join-Path $_.FullName 'copyright'
+            if (Test-Path $c) { Copy-Item $c "out\licencias\$($_.Name).txt" }
+          }
+          "ninfer $env:NINFER_COMMIT`ncuda $env:CUDA_VERSION`nvcpkg $env:VCPKG_COMMIT" | Set-Content out\VERSION.txt
+          $root = (Resolve-Path out).Path
+          Get-ChildItem out -Recurse -File | Where-Object Name -ne 'SHA256SUMS.txt' | ForEach-Object {
+            "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.FullName.Substring($root.Length + 1).Replace('\', '/'))"
+          } | Set-Content out\SHA256SUMS.txt
+          Get-Content out\SHA256SUMS.txt
+
+      - name: Upload the program
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ninfer-serve-windows-sm89
+          path: out
+          if-no-files-found: error
+          retention-days: 7
+
+      # After the upload on purpose: a failing test marks the run red but does not lose the build.
+      - name: Tests that need no graphics card
+        run: |
+          $env:PATH = "$pwd\out;$env:PATH"
+          & .\out\ninfer-serve.exe --help | Select-Object -First 3
+          if ($LASTEXITCODE -ne 0) { throw 'ninfer-serve --help failed' }
+          ctest --test-dir build --output-on-failure --no-tests=error -R '^(ninfer_tool_call_parser_test|ninfer_openai_schema_test|ninfer_serve_options_test)$'
+          if ($LASTEXITCODE -ne 0) { throw 'Tests failed' }
+
+      - name: Keep the logs if something fails
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: logs
+          path: |
+            build.log
+            build/CMakeFiles/CMakeConfigureLog.yaml
+            vcpkg/buildtrees/*/*.log
+          if-no-files-found: ignore
+          retention-days: 3
