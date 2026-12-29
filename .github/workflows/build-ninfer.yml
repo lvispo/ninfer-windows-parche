@@ -151,9 +151,13 @@ jobs:
       - name: Tests that need no graphics card
         run: |
           $env:PATH = "$pwd\out;$env:PATH"
-          & .\out\ninfer-serve.exe --help | Select-Object -First 3
-          if ($LASTEXITCODE -ne 0) { throw 'ninfer-serve --help failed' }
-          ctest --test-dir build --output-on-failure --no-tests=error -R '^(ninfer_tool_call_parser_test|ninfer_openai_schema_test|ninfer_serve_options_test)$'
+          $help = & .\out\ninfer-serve.exe --help
+          $code = $LASTEXITCODE
+          $help | Select-Object -First 3
+          if ($code -ne 0) { throw "ninfer-serve --help failed ($code)" }
+          cmake --build build --parallel 4 --target ninfer_cli_options_test ninfer_qwen3_6_ngram_policy_test ninfer_qwen3_6_runtime_mechanisms_test
+          if ($LASTEXITCODE -ne 0) { throw 'The extra tests do not build' }
+          ctest --test-dir build --output-on-failure --no-tests=error -R '^(ninfer_tool_call_parser_test|ninfer_openai_schema_test|ninfer_serve_options_test|ninfer_cli_options_test|ninfer_qwen3_6_ngram_policy_test|ninfer_qwen3_6_runtime_mechanisms_test)$'
           if ($LASTEXITCODE -ne 0) { throw 'Tests failed' }
 
       - name: Keep the logs if something fails
