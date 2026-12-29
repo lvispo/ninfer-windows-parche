@@ -1,0 +1,128 @@
+diff --git a/src/core/arena.cu b/src/core/arena.cu
+index 902e2685..e36cc999 100644
+--- a/src/core/arena.cu
++++ b/src/core/arena.cu
+@@ -3,14 +3,43 @@
+ #include <cuda_runtime.h>
+ 
+ #include <cstdio>
++#include <cstdlib>
+ #include <limits>
+ #include <new>
+ #include <stdexcept>
+ #include <string>
+ 
++#if defined(_WIN32)
++#include <malloc.h>
++#endif
++
+ namespace ninfer {
+ namespace {
+ 
++// Under WDDM, pinned host memory is also mapped into the GPU address space, so a large
++// cudaMallocHost can fail on a nearly full card although Windows still has free RAM. Only buffers
++// of at least this size (Host KV, checkpoint images, Vision overlay weights) may fall back to
++// pageable memory; the small per-round exchange buffers must stay pinned.
++constexpr std::size_t kPageableFallbackMinBytes = std::size_t{16} << 20;
++constexpr std::size_t kPageableAlignment        = 4096;
++
++void* allocate_pageable(std::size_t size_bytes) noexcept {
++#if defined(_WIN32)
++    return _aligned_malloc(size_bytes, kPageableAlignment);
++#else
++    void* ptr = nullptr;
++    return posix_memalign(&ptr, kPageableAlignment, size_bytes) == 0 ? ptr : nullptr;
++#endif
++}
++
++void free_pageable(void* ptr) noexcept {
++#if defined(_WIN32)
++    _aligned_free(ptr);
++#else
++    std::free(ptr);
++#endif
++}
++
+ std::string cuda_error_message(const char* prefix, cudaError_t err) {
+     return std::string(prefix) + ": " + cudaGetErrorName(err) + ": " + cudaGetErrorString(err);
+ }
+@@ -44,11 +73,14 @@ void free_device(void*& ptr) noexcept {
+     }
+ }
+ 
+-void free_pinned(void*& ptr) noexcept {
+-    if (ptr != nullptr) {
++void free_host(void*& ptr, bool pageable) noexcept {
++    if (ptr == nullptr) { return; }
++    if (pageable) {
++        free_pageable(ptr);
++    } else {
+         log_cuda_error("cudaFreeHost", cudaFreeHost(ptr));
+-        ptr = nullptr;
+     }
++    ptr = nullptr;
+ }
+ 
+ } // namespace
+@@ -247,30 +279,39 @@ PinnedHostBuffer::PinnedHostBuffer(std::size_t size_bytes) {
+     void* ptr             = nullptr;
+     const cudaError_t err = cudaMallocHost(&ptr, size_bytes);
+     if (err != cudaSuccess) {
+-        throw std::runtime_error(cuda_error_message("cudaMallocHost failed", err));
++        const std::string message = cuda_error_message("cudaMallocHost failed", err) + " (" +
++                                    std::to_string(size_bytes >> 20) + " MiB of host memory)";
++        ptr = size_bytes >= kPageableFallbackMinBytes ? allocate_pageable(size_bytes) : nullptr;
++        if (ptr == nullptr) { throw std::runtime_error(message); }
++        pageable_ = true;
++        std::fprintf(stderr, "%s; using pageable memory, transfers will be slower\n",
++                     message.c_str());
+     }
+ 
+     data_ = ptr;
+     size_ = size_bytes;
+ }
+ 
+-PinnedHostBuffer::~PinnedHostBuffer() { free_pinned(data_); }
++PinnedHostBuffer::~PinnedHostBuffer() { free_host(data_, pageable_); }
+ 
+ PinnedHostBuffer::PinnedHostBuffer(PinnedHostBuffer&& other) noexcept
+-    : data_(other.data_), size_(other.size_) {
+-    other.data_ = nullptr;
+-    other.size_ = 0;
++    : data_(other.data_), size_(other.size_), pageable_(other.pageable_) {
++    other.data_     = nullptr;
++    other.size_     = 0;
++    other.pageable_ = false;
+ }
+ 
+ PinnedHostBuffer& PinnedHostBuffer::operator=(PinnedHostBuffer&& other) noexcept {
+     if (this == &other) { return *this; }
+ 
+-    free_pinned(data_);
+-    data_ = other.data_;
+-    size_ = other.size_;
++    free_host(data_, pageable_);
++    data_     = other.data_;
++    size_     = other.size_;
++    pageable_ = other.pageable_;
+ 
+-    other.data_ = nullptr;
+-    other.size_ = 0;
++    other.data_     = nullptr;
++    other.size_     = 0;
++    other.pageable_ = false;
+     return *this;
+ }
+ 
+diff --git a/src/core/arena.h b/src/core/arena.h
+index e9fd29a0..2c4d32ef 100644
+--- a/src/core/arena.h
++++ b/src/core/arena.h
+@@ -106,6 +106,7 @@ public:
+ private:
+     void* data_       = nullptr;
+     std::size_t size_ = 0;
++    bool pageable_    = false; // large buffer that fell back to ordinary host memory
+ };
+ 
+ using WorkspaceArena = DeviceArena;

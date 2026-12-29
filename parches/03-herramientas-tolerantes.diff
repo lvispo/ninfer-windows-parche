@@ -1,0 +1,119 @@
+diff --git a/src/targets/qwen3_6/impl/frontend/tool_call_parser.cpp b/src/targets/qwen3_6/impl/frontend/tool_call_parser.cpp
+index 38102c4a..0fa6bb23 100644
+--- a/src/targets/qwen3_6/impl/frontend/tool_call_parser.cpp
++++ b/src/targets/qwen3_6/impl/frontend/tool_call_parser.cpp
+@@ -413,16 +413,30 @@ public:
+                          const Contract& contract)
+         : text_(text), max_name_length_(max_name_length), contract_(contract) {}
+ 
+-    FallbackReason parse(std::vector<RawToolCall>& calls) const {
++    // trailing_begin is the offset of ordinary text after the last complete call, or the region
++    // size when there is none.
++    FallbackReason parse(std::vector<RawToolCall>& calls, std::size_t& trailing_begin) const {
+         std::size_t pos = 0;
++        trailing_begin  = text_.size();
+         for (;;) {
+             skip_format_whitespace(text_, pos);
+             if (pos == text_.size()) {
+                 return calls.empty() ? FallbackReason::MalformedStructure : FallbackReason::None;
+             }
+             if (!starts_with_at(text_, pos, kToolOpen)) {
+-                return calls.empty() ? FallbackReason::MalformedStructure
+-                                     : FallbackReason::TrailingContent;
++                if (calls.empty()) { return FallbackReason::MalformedStructure; }
++                // Prose after complete calls does not invalidate them. Anything that still looks
++                // like tool markup is ambiguous, so the strict fallback is kept for it.
++                const std::string_view rest = text_.substr(pos);
++                for (const std::string_view marker :
++                     {kToolOpen, kToolClose, kFunctionOpen, kFunctionClose, kParamOpen,
++                      kParamClose}) {
++                    if (rest.find(marker) != std::string_view::npos) {
++                        return FallbackReason::TrailingContent;
++                    }
++                }
++                trailing_begin = pos;
++                return FallbackReason::None;
+             }
+ 
+             RawToolCall call;
+@@ -445,7 +459,14 @@ private:
+         const FallbackReason failure = parse_function(pos, call);
+         if (failure != FallbackReason::None) { return failure; }
+         skip_format_whitespace(text_, pos);
+-        return consume(pos, kToolClose) ? FallbackReason::None : FallbackReason::MalformedStructure;
++        // The function is already closed here, so output that ends before </tool_call> (complete
++        // or cut short) has lost no argument.
++        if (consume(pos, kToolClose)) { return FallbackReason::None; }
++        if (kToolClose.starts_with(text_.substr(pos))) {
++            pos = text_.size();
++            return FallbackReason::None;
++        }
++        return FallbackReason::MalformedStructure;
+     }
+ 
+     FallbackReason parse_function(std::size_t& pos, RawToolCall& call) const {
+@@ -608,12 +629,18 @@ ParsedToolCallOutput parse_qwen_tool_call_output(const std::string& text,
+     std::vector<RawToolCall> raw_calls;
+     const std::string_view tool_region = std::string_view(text).substr(first);
+     const QwenToolRegionParser parser(tool_region, max_tool_name_length, contract);
+-    const FallbackReason failure = parser.parse(raw_calls);
++    std::size_t trailing_begin   = tool_region.size();
++    const FallbackReason failure = parser.parse(raw_calls, trailing_begin);
+     if (failure != FallbackReason::None) {
+         out.diagnostics.fallback_reason = failure;
+         return fallback(text, out.diagnostics);
+     }
+ 
++    if (trailing_begin < tool_region.size()) {
++        if (!out.content.empty()) { out.content += "\n\n"; }
++        out.content.append(tool_region.substr(trailing_begin));
++    }
++
+     out.tool_calls.reserve(raw_calls.size());
+     for (const RawToolCall& raw : raw_calls) {
+         out.tool_calls.push_back(normalize_raw_tool_call(raw, contract, out.diagnostics));
+@@ -684,7 +711,9 @@ ToolCallOutputDecoder::Terminal ToolCallOutputDecoder::finish() {
+         trailing_whitespace_.clear();
+         tool_region_.clear();
+         marker_prefix_bytes_ = 0;
+-        return Terminal{.content     = {},
++        // Text before the calls was already published by feed(); separate the prose that followed.
++        if (!parsed.content.empty()) { parsed.content.insert(0, "\n\n"); }
++        return Terminal{.content     = std::move(parsed.content),
+                         .tool_calls  = std::move(parsed.tool_calls),
+                         .diagnostics = parsed.diagnostics};
+     }
+diff --git a/tests/test_tool_call_parser.cpp b/tests/test_tool_call_parser.cpp
+index 6e1d48f8..76722928 100644
+--- a/tests/test_tool_call_parser.cpp
++++ b/tests/test_tool_call_parser.cpp
+@@ -552,9 +552,26 @@ int test_strict_structure_and_active_tool_set() {
+                        "missing structural tags were accepted");
+ 
+     const std::string suffix = tool_call("configure", {{"value", "x"}}) + "\nextra answer";
+-    failures +=
+-        check_rejected(suffix, contract, ninfer::ToolCallParseFallbackReason::TrailingContent,
+-                       "non-whitespace suffix was accepted");
++    const auto with_suffix = fi::parse_qwen_tool_call_output(suffix, 64, contract);
++    failures += check(with_suffix.is_tool_call_response && with_suffix.tool_calls.size() == 1 &&
++                          with_suffix.content == "extra answer",
++                      "complete call was lost because of trailing prose");
++
++    failures += check_rejected(suffix + " <function=configure>", contract,
++                               ninfer::ToolCallParseFallbackReason::TrailingContent,
++                               "ambiguous trailing tool markup was accepted");
++
++    const std::string unclosed =
++        "<tool_call>\n<function=configure>\n<parameter=value>\nx\n</parameter>\n</function>";
++    for (const std::string& text : {unclosed, unclosed + "\n", unclosed + "\n</tool_"}) {
++        const auto parsed = fi::parse_qwen_tool_call_output(text, 64, contract);
++        failures += check(parsed.is_tool_call_response && parsed.tool_calls.size() == 1 &&
++                              parsed.content.empty(),
++                          "closed function was lost because </tool_call> was missing");
++    }
++    failures += check_rejected(unclosed + "\nextra answer", contract,
++                               ninfer::ToolCallParseFallbackReason::MalformedStructure,
++                               "prose was accepted in place of </tool_call>");
+ 
+     const std::string missing_parameter_close =
+         "<tool_call>\n<function=configure>\n<parameter=value>\nx\n"

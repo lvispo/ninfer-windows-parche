@@ -1,0 +1,89 @@
+diff --git a/src/serve/serve_options.cpp b/src/serve/serve_options.cpp
+index 54ec77f5..8307f729 100644
+--- a/src/serve/serve_options.cpp
++++ b/src/serve/serve_options.cpp
+@@ -89,6 +89,7 @@ std::string serve_usage_text(const char* argv0) {
+            "[--spec mtp|dflash|dflash2 --draft-tokens N] "
+            "[--ngram off|chain [--ngram-max V] [--ngram-n N] [--ngram-min N] [--ngram-pool-mib M]] "
+            "[--default-max-tokens N] [--default-thinking-budget N] "
++           "[--default-reasoning-effort low|medium|xhigh] "
+            "[--vision] [--vision-max-tokens N] [--no-cuda-graph] [--no-prefix-reuse] "
+            "[--lm-head-draft] [--no-thinking] [--preserve-thinking] [--cors] "
+            "[--temperature F] [--top-p F] [--top-k N] [--min-p F] [--presence-penalty F] "
+@@ -327,6 +328,18 @@ ServeOptions parse_serve_options(int argc, char** argv) {
+                 throw std::invalid_argument("--default-thinking-budget is out of range");
+             }
+             options.default_thinking_budget = static_cast<std::uint32_t>(budget);
++        } else if (arg == "--default-reasoning-effort") {
++            const std::string_view effort = require_value("--default-reasoning-effort");
++            if (effort == "low") {
++                options.default_reasoning_effort = ninfer::ReasoningEffort::Low;
++            } else if (effort == "medium") {
++                options.default_reasoning_effort = ninfer::ReasoningEffort::Medium;
++            } else if (effort == "xhigh") {
++                options.default_reasoning_effort = ninfer::ReasoningEffort::XHigh;
++            } else {
++                throw std::invalid_argument(
++                    "--default-reasoning-effort must be low, medium or xhigh");
++            }
+         } else if (arg == "--vision") {
+             options.enable_vision = true;
+         } else if (arg == "--vision-residency") {
+diff --git a/src/serve/serve_options.h b/src/serve/serve_options.h
+index 43d9e085..b7b54a10 100644
+--- a/src/serve/serve_options.h
++++ b/src/serve/serve_options.h
+@@ -67,6 +67,8 @@ struct ServeOptions {
+         true; // default thinking mode for the generation prompt (--no-thinking opts out)
+     bool preserve_thinking = false;
+     std::optional<std::uint32_t> default_thinking_budget;
++    // Used when a thinking request names no effort; unset => the chat template default (xhigh).
++    std::optional<ninfer::ReasoningEffort> default_reasoning_effort;
+     int default_max_tokens = kDefaultMaxTokens;
+     bool enable_cors       = false; // send permissive CORS headers for browser UIs
+     // Process-level explicit overrides layered between registered model/mode defaults and request
+diff --git a/src/serve/translate.cpp b/src/serve/translate.cpp
+index d14f3c1b..4953bbbc 100644
+--- a/src/serve/translate.cpp
++++ b/src/serve/translate.cpp
+@@ -130,7 +130,13 @@ ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& reques
+         }
+         return result;
+     };
+-    if (!request.reasoning_effort) { return complete(); }
++    if (!request.reasoning_effort) {
++        if (result.enable_thinking && server.default_reasoning_effort &&
++            capabilities.reasoning_effort.supports(*server.default_reasoning_effort)) {
++            result.reasoning_effort = server.default_reasoning_effort;
++        }
++        return complete();
++    }
+ 
+     const RequestedReasoningEffort requested = *request.reasoning_effort;
+     const bool enables_thinking              = requested != RequestedReasoningEffort::None;
+diff --git a/tests/test_serve_options.cpp b/tests/test_serve_options.cpp
+index c9497470..759352a5 100644
+--- a/tests/test_serve_options.cpp
++++ b/tests/test_serve_options.cpp
+@@ -389,6 +389,21 @@ int main() {
+                            .execution.thinking.budget,
+                       "non-thinking request inherited the server thinking budget");
+     request.enable_thinking.reset();
++    const ServeOptions low_effort =
++        parse({"ninfer-serve", "model.ninfer", "--default-reasoning-effort", "low"});
++    failures += check(resolve_prompt_semantics(request, low_effort, prompt_capabilities)
++                              .effective_reasoning_effort == ninfer::ReasoningEffort::Low,
++                      "server reasoning effort default was not used");
++    request.reasoning_effort = RequestedReasoningEffort::XHigh;
++    failures += check(resolve_prompt_semantics(request, low_effort, prompt_capabilities)
++                              .effective_reasoning_effort == ninfer::ReasoningEffort::XHigh,
++                      "request reasoning effort did not win over the server default");
++    request.reasoning_effort.reset();
++    request.enable_thinking = false;
++    failures += check(!resolve_prompt_semantics(request, low_effort, prompt_capabilities)
++                           .effective_reasoning_effort,
++                      "server reasoning effort default re-enabled thinking");
++    request.enable_thinking.reset();
+     request.reasoning_effort   = RequestedReasoningEffort::Low;
+     const auto explicit_effort = resolve_prompt_semantics(request, defaults, prompt_capabilities);
+     failures +=
